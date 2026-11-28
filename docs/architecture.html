@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How it fits together - JBend documentation</title>
+<link rel="stylesheet" href="docs.css">
+</head>
+<body>
+<noscript><p style="padding:8px 14px"><a href="index.html">JBend documentation: all pages</a></p></noscript>
+<main>
+<h1>How it fits together</h1>
+<p class="kind">The launcher, the server core, threads</p>
+<h2 id="launcher">The launcher</h2>
+<p><code>com.Main</code> creates a <code>Launcher</code> and calls <code>startThreads()</code>. That is all it does:</p>
+<pre>public static void main(String[] args) {
+    launcher = new Launcher(args.length &gt; 0 ? args[0] : Launcher.DEFAULT_CONFIG);
+    launcher.startThreads();
+}</pre>
+<p>The launcher reads the config in three stages, each its own class in <code>com.lang.conf</code>:</p>
+<ol>
+<li><b>ConfLexer</b> turns the text into tokens: words, block headers, line breaks. Comments and quotes are handled here.</li>
+<li><b>ConfParser</b> turns tokens into a flat program of four instructions: <code>AppDef</code> (the name), <code>Def</code> (a block opens), <code>Func</code> (a setting) and <code>Fed</code> (the block closes).</li>
+<li><b>ConfInterpreter</b> fills in environment variables.</li>
+</ol>
+<p>The launcher then executes the program. Each time a block closes it builds what the block describes
+and adds it to a list of threads.</p>
+
+<h2 id="stages">Start order</h2>
+<p>Threads start one at a time, in file order. Each thread calls <code>Main.launcher.nextStage()</code> when it is ready:
+the database manager once it has connected, a server once its port is open, the login handler once its tables
+exist and its sessions are loaded. Only then does the next thread start. So a web server never takes a request
+before the database it needs is there.</p>
+<pre>[Database] Connected to shop at localhost:3306 as shop_user
+[Login] Ready. 3 live sessions, 0 bans.
+[HTTP] Listening on 0.0.0.0:8080
+[Launcher] Started 4 threads: DatabaseManager, LoginHandler, HTTP:8080, Console</pre>
+<p>If a thread fails to get ready (a port in use, a database that is down) it says so and the launcher carries on,
+so one failure does not hide the rest. A thread that never reports is skipped after 15 seconds.</p>
+
+<h2 id="server">The server core</h2>
+<p>Every server in JBend, whatever it speaks, is the same class: <code>com.server.Server</code>, one thread around one
+<code>java.nio</code> selector, handling every connection on its port without a thread per client. What differs is the
+<code>Protocol</code> plugged into it.</p>
+<pre>            bytes in                         messages
+socket ---&gt; Server ---&gt; Protocol.receive() ---&gt; your code
+socket &lt;--- Server &lt;--- connection's send queue &lt;--- c.sendMessage()</pre>
+<ul>
+<li><b>Reading.</b> TCP delivers a stream, not messages: a read may hold half a request or three of them. The server hands
+whatever arrived to the protocol, which keeps unfinished data in the connection's inbound buffer until a whole message is there.</li>
+<li><b>Writing.</b> Sends never block. Bytes are queued on the connection and written as the socket accepts them, so a large file
+or a slow client cannot stall anyone else, and nothing is cut short. A client that stops reading is dropped once 32 MB is waiting for it.</li>
+<li><b>Closing.</b> <code>c.disconnect()</code> closes after everything queued has been written. <code>c.kill()</code> closes now.</li>
+<li><b>Thread safety.</b> Sending to and disconnecting a connection are safe from any thread, which matters because database callbacks and game loops do both.</li>
+<li><b>Flood protection.</b> An address that opens more than 120 connections in 10 seconds is refused for 5 minutes. Local connections are exempt, since behind a proxy everyone arrives from 127.0.0.1.</li>
+</ul>
+
+<h2 id="connection">Connections</h2>
+<p>A <code>ServerConnection</code> is one client. The methods you will use:</p>
+<div class="tablewrap"><table>
+<tr><th>Method</th><th>Does</th></tr>
+<tr><td><code>sendMessage(String)</code></td><td>Send in the protocol's format: a WebSocket frame, a line of TCP.</td></tr>
+<tr><td><code>sendBytes(byte[])</code></td><td>Send raw bytes.</td></tr>
+<tr><td><code>disconnect()</code> / <code>kill()</code></td><td>Close after pending writes / close immediately.</td></tr>
+<tr><td><code>set(key, value)</code> / <code>get(key)</code></td><td>Attach your own state to the connection: a player, a room, a counter.</td></tr>
+<tr><td><code>getUser()</code></td><td>The logged-in account, or null.</td></tr>
+<tr><td><code>getClientIP()</code></td><td>The visitor's address, read from <code>X-Forwarded-For</code> when the connection came through a local proxy.</td></tr>
+<tr><td><code>getConnectionID()</code></td><td>A small number unique among this server's open connections.</td></tr>
+<tr><td><code>isClosed()</code></td><td>True once dropped. Sends to a closed connection are ignored.</td></tr>
+</table></div>
+
+<h2 id="app">Your own thread</h2>
+<p>An <code>app</code> block starts any <code>Runnable</code>. For a loop that ticks, extend <code>NetApplication</code>:</p>
+<pre>package com.example;
+
+import com.Main;
+import com.NetApplication;
+import com.console.Console;
+
+public class Heartbeat extends NetApplication {
+    public String getAppName() { return "Heartbeat"; }
+    public int tickMillis() { return 5000; }
+    public void runApplication() {
+        Console.output("Heartbeat", Main.launcher.totalConnections() + " connections");
+    }
+}</pre>
+<pre>app:
+class com.example.Heartbeat</pre>
+<p>Your code reaches everything else through <code>Main.launcher</code>:</p>
+<div class="tablewrap"><table>
+<tr><th>Call</th><th>Returns</th></tr>
+<tr><td><code>databaseManager()</code></td><td>The database manager, or null without a <code>dataserver</code> block.</td></tr>
+<tr><td><code>getLoginHandler()</code></td><td>The login handler, or null without a <code>login</code> block.</td></tr>
+<tr><td><code>getServer(port)</code>, <code>servers()</code></td><td>A server by port; all servers.</td></tr>
+<tr><td><code>getWebServer()</code>, <code>getWebsocketServer()</code>, <code>getServer()</code></td><td>The first HTTP, WebSocket or TCP server.</td></tr>
+<tr><td><code>setting(name, fallback)</code></td><td>A value from a <code>set</code> line.</td></tr>
+<tr><td><code>putStatus(key, supplier)</code></td><td>Adds a value of yours to <code>/api/status</code>.</td></tr>
+<tr><td><code>getApplicationName()</code>, <code>appVersion()</code>, <code>uptimeString()</code></td><td>What they say.</td></tr>
+</table></div>
+
+<h2 id="threads">Which thread runs my code?</h2>
+<div class="tablewrap"><table>
+<tr><th>Code</th><th>Runs on</th></tr>
+<tr><td>A protocol's hooks (<code>handle</code>, <code>processCustomMessage</code>, <code>processMessage</code>, <code>onClose</code>)</td><td>That server's thread. Keep them quick: while one runs, that port handles nothing else.</td></tr>
+<tr><td><code>ServerQuery.done()</code>, login callbacks</td><td>The database thread.</td></tr>
+<tr><td>An <code>app</code> class</td><td>Its own thread.</td></tr>
+<tr><td>Console commands</td><td>The console thread.</td></tr>
+</table></div>
+<p>State touched from more than one of these needs a lock. JBGame guards its whole world with one
+(<code>synchronized (game.lock)</code>), which is the simplest thing that works.</p>
+
+<h2 id="embedding">Assembling in code instead</h2>
+<p>The config file is the intended way, but the same pieces can be put together by hand, which is how JBend 1.x applications were written and still works:</p>
+<pre>Launcher launcher = new Launcher();          // empty: reads no file
+Main.launcher = launcher;
+launcher.addDatabaseManager("localhost", "shop", "shop_user", "s3cret");
+launcher.addLoginHandler();
+launcher.addServer(new Site("res/front/", 8080));
+launcher.addServer(new Chat(8081));
+launcher.loadThread(new Heartbeat(), "Heartbeat");
+launcher.addConsole();
+launcher.startThreads();</pre>
+</main>
+<script src="docs.js"></script>
+</body>
+</html>

@@ -1,138 +1,241 @@
 package com.server.entity;
 
-import java.net.*;
-import com.server.protocol.*;
-import com.server.*;
-
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.net.Socket;
+import java.nio.ByteBuffer;
+import java.nio.channels.SelectionKey;
+import java.nio.channels.SocketChannel;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
-import com.server.web.*;
+import java.util.HashMap;
 
+import com.server.Server;
+import com.server.protocol.WebSocket;
+import com.server.web.Cookie;
+
+/**
+ * One client connected to a {@link Server}.
+ *
+ * <p>Application code mostly uses three things: {@link #sendMessage(String)},
+ * {@link #disconnect()}, and the attribute map ({@link #set} / {@link #get}),
+ * which is where a protocol or a game keeps per-connection state such as the
+ * logged-in user.</p>
+ */
 public class ServerConnection {
 
-    private Socket socket; //socket associated with connection for data sending
-    private int connectionID; //set to -1 until server assigns an id
-    private int port;
+    private final Server serverOf;
+    private final SocketChannel channel;
+    private final Socket socket;
+    private final String ip;
+    private final int port;
+    private final long connectedAt;
+    private SelectionKey key;
+
+    private int connectionID = -1;
     private int state;
-    private boolean needsReply; //true if waiting for a server response
-    private Server serverOf; //reference to the server that this connection belongs to
-    private ArrayList<Cookie> cookies; //stores cookies from HTTP responses
-    private String name; //associate a username with the connection
-    private boolean ping; //set to true when server initiates ping pong to check if connection is active
-    private long ttr; //time to respond to ping before getting kicked
-    private String pong; //required pong response
-    private long nextPing; //next time to ping the connection
-    private boolean isWelcome; //server handshakes
+    private boolean needsReply;
+    private boolean isWelcome;
+    private String name = "";
+    private ArrayList<Cookie> cookies = new ArrayList<>();
+    private final HashMap<String, Object> attributes = new HashMap<>();
 
+    // bytes received but not yet a complete message; owned by the protocol
+    private final ByteArrayOutputStream inbound = new ByteArrayOutputStream();
 
-    public ServerConnection(Server of, Socket s) {
-        socket=s;
-        connectionID=-1;
-        port = s.getPort();
-        state=0;
-        if (of.getAPI().getName().equals("WebSocket"))
-            state=WebSocket.AWAITING_REGISTRATION;
-        needsReply=false;
-        serverOf=of;
-        cookies = new ArrayList<>();
-        name="";
-        ping=false;
-        ttr=0;
-        pong="";
-        nextPing=0;
-        isWelcome=false;
+    // outgoing bytes waiting for the socket
+    private final ArrayDeque<ByteBuffer> outbound = new ArrayDeque<>();
+    private final Object writeLock = new Object();
+    private long queuedBytes;
+    private volatile boolean closing, closed;
+    private long closingSince;
+
+    private boolean ping;
+    private long ttr, nextPing;
+    private String pong = "";
+    private long lastActivity;
+    private long bytesIn, bytesOut;
+
+    public ServerConnection(Server of, SocketChannel ch) {
+        serverOf = of;
+        channel = ch;
+        socket = ch.socket();
+        ip = socket.getInetAddress().getHostAddress();
+        port = socket.getPort();
+        connectedAt = lastActivity = System.currentTimeMillis();
     }
 
+    // ------------------------------------------------------------ messaging
 
-    public String toString() {
-        String ip=(((InetSocketAddress) socket.getRemoteSocketAddress()).getAddress()).toString().replace(":",".");
-        long ttrdisp = 0;
-        long nxtpingdisp = 0;
-        long now = System.currentTimeMillis();
-        if (ttr>0) {
-            ttrdisp = ttr-now;
-        }
-        if (nextPing>0) {
-            nxtpingdisp = nextPing-now;
-        }
-        if (serverOf.getAPI().getName().equals("WebSocket"))
-            return "[Connection: id="+connectionID+" port="+port+"] state: "+getStateString()+", ip="+ip+"ping="+ping+" pong="+pong+" ttr="+(ttrdisp)+" nextPing="+nxtpingdisp+" ";
-        return "[Connection: id="+connectionID+" port="+port+" ip="+ip
-                +" ping="+ping+" pong="+pong+" ttr="+(ttrdisp)+" nextPing="+nxtpingdisp+" ";
+    /** Send a message the way this connection's protocol sends messages (framed for WebSocket, raw for TCP). */
+    public void sendMessage(String s) {
+        serverOf.getAPI().sendMessage(this, s);
     }
 
-    public String toShortString() {
-        String ip=(((InetSocketAddress) socket.getRemoteSocketAddress()).getAddress()).toString().replace(":",".");
-        return "[Connection: "+connectionID+", "+ip+"]";
+    public void sendText(String s) {
+        serverOf.getAPI().sendText(this, s);
     }
 
-    private String getStateString() {
-        switch (state) {
-            case WebSocket.AWAITING_REGISTRATION:
-                return "Awaiting registration from server";
-            case WebSocket.HANDSHAKE_INCOMPLETE:
-                return "Awaiting WebSocket handshake completion";
-            case WebSocket.ACTIVE:
-                return "Ready for data transfer";
-        }
-        return "Invalid state";
+    /** Send raw bytes, with no framing. */
+    public void sendBytes(byte[] b) {
+        serverOf.send(this, b);
     }
 
-    public void setConnectionID(int id) {connectionID=id;}
-    public void setState(int s) {state=s;}
-
+    /** Close after everything already queued has been written. */
     public void disconnect() {
         serverOf.dropConnection(this);
     }
 
-    public void disconnect(Server S) {
-        S.dropConnection(this);
+    public void disconnect(Server s) {
+        serverOf.dropConnection(this);
     }
 
-    public void sendMessage(String s) {
-        serverOf.getAPI().sendMessage(this,s);
+    /** Close right now, discarding anything unsent. */
+    public void kill() {
+        serverOf.dropNow(this);
     }
-    public void sendText(String s) {serverOf.getAPI().sendText(this,s);}
-
-    public Socket getSocket() {return socket;}
-    public int getConnectionID() {return connectionID;}
-    public boolean isActive(){return (state==WebSocket.ACTIVE);}
-    public int getPort(){return port;}
-    public int getState(){return state;}
-    public boolean needsReply() {return needsReply;}
-    public void setNeedsReply(boolean b) {needsReply=b;}
-    public Server getServer(){return serverOf;}
-
-    public String getCookie(String x) {
-        for (Cookie c: cookies) {
-            if (c.field().equals(x))
-                return c.value();
-        }
-        return "";
-    }
-
-    public ArrayList<Cookie> getCookies() {
-        return cookies;
-    }
-
-    public void setCookies(ArrayList<Cookie> cookies) {
-        this.cookies = cookies;
-    }
-
-    public String getName(){return name;}
-    public void setName(String n){name=n;}
-
-    public void setPing(boolean b) {ping=b;}
-    public boolean getPing(){return ping;}
-    public void setTTR(long r) {ttr=r;}
-    public long getTTR(){return ttr;}
-    public void setPong(String s) {pong=s;}
-    public String getPong(){return pong;}
-    public void setNextPing(long l) {nextPing=l;}
-    public long getNextPing() {return nextPing;}
-    public boolean isWelcome(){return isWelcome;}
-    public void setWelcome(boolean b) {isWelcome=b;}
 
     public void pong(String dat) {
-        serverOf.pong(this,dat);
+        serverOf.pong(this, dat);
+    }
+
+    // -------------------------------------------------- per-connection state
+
+    /** Attach a value to this connection, for example the player it belongs to. */
+    public void set(String key, Object value) {
+        synchronized (attributes) {
+            if (value == null)
+                attributes.remove(key);
+            else
+                attributes.put(key, value);
+        }
+    }
+
+    public Object get(String key) {
+        synchronized (attributes) {
+            return attributes.get(key);
+        }
+    }
+
+    public String getString(String key) {
+        Object o = get(key);
+        return o == null ? null : o.toString();
+    }
+
+    public boolean has(String key) {
+        return get(key) != null;
+    }
+
+    /** The account this connection is logged in as, or null. Set by HTTP sessions and by WebSocket logins. */
+    public String getUser() {
+        return getString("user");
+    }
+
+    public void setUser(String user) {
+        set("user", user);
+    }
+
+    public String getCookie(String x) {
+        for (Cookie c : cookies)
+            if (c.field().equals(x))
+                return c.value();
+        return null;
+    }
+
+    public ArrayList<Cookie> getCookies() { return cookies; }
+    public void setCookies(ArrayList<Cookie> c) { cookies = c == null ? new ArrayList<Cookie>() : c; }
+
+    // ------------------------------------------- used by Server and Protocol
+
+    /** Bytes received so far that don't yet make a whole message. Protocols append to and consume from this. */
+    public ByteArrayOutputStream inbound() { return inbound; }
+
+    public Object writeLock() { return writeLock; }
+
+    /** Server use only; hold {@link #writeLock()}. */
+    public void queue(ByteBuffer b) {
+        outbound.addLast(b);
+        queuedBytes += b.remaining();
+    }
+
+    public long queuedBytes() { return queuedBytes; }
+
+    /** Server use only; hold {@link #writeLock()}. Returns true when nothing is left to write. */
+    public boolean writeQueued() throws IOException {
+        while (!outbound.isEmpty()) {
+            ByteBuffer b = outbound.peekFirst();
+            int n = channel.write(b);
+            queuedBytes -= n;
+            bytesOut += n;
+            if (b.hasRemaining())
+                return false; // socket is full; the server will call again when it drains
+            outbound.removeFirst();
+        }
+        return true;
+    }
+
+    public void setClosing() {
+        if (!closing) {
+            closing = true;
+            closingSince = System.currentTimeMillis();
+        }
+    }
+
+    public boolean isClosing() { return closing; }
+    public long closingSince() { return closingSince; }
+    public void markClosed() { closed = true; }
+    /** True once the connection has been dropped. Sends to a closed connection are ignored. */
+    public boolean isClosed() { return closed; }
+    public void touch() { lastActivity = System.currentTimeMillis(); }
+    public void countIn(int n) { bytesIn += n; }
+    public SelectionKey getKey() { return key; }
+    public void setKey(SelectionKey k) { key = k; }
+    public SocketChannel getChannel() { return channel; }
+
+    // ------------------------------------------------------------- accessors
+
+    public Socket getSocket() { return socket; }
+    public Server getServer() { return serverOf; }
+    public int getConnectionID() { return connectionID; }
+    public void setConnectionID(int id) { connectionID = id; }
+    /** The address the socket connected from. Behind a reverse proxy this is the proxy; see {@link #getClientIP()}. */
+    public String getIP() { return ip; }
+    /** The visitor's address: the forwarded address when a trusted proxy supplied one, otherwise {@link #getIP()}. */
+    public String getClientIP() {
+        String f = getString("forwarded-for");
+        return f == null ? ip : f;
+    }
+    public int getPort() { return port; }
+    public int getState() { return state; }
+    public void setState(int s) { state = s; }
+    public boolean isActive() { return state == WebSocket.ACTIVE; }
+    public boolean needsReply() { return needsReply; }
+    public void setNeedsReply(boolean b) { needsReply = b; }
+    public String getName() { return name; }
+    public void setName(String n) { name = n; }
+    public boolean isWelcome() { return isWelcome; }
+    public void setWelcome(boolean b) { isWelcome = b; }
+    public long connectedAt() { return connectedAt; }
+    public long lastActivity() { return lastActivity; }
+    public long idleMillis() { return System.currentTimeMillis() - lastActivity; }
+
+    public void setPing(boolean b) { ping = b; }
+    public boolean getPing() { return ping; }
+    public void setTTR(long r) { ttr = r; }
+    public long getTTR() { return ttr; }
+    public void setPong(String s) { pong = s; }
+    public String getPong() { return pong; }
+    public void setNextPing(long l) { nextPing = l; }
+    public long getNextPing() { return nextPing; }
+
+    @Override
+    public String toString() {
+        long secs = (System.currentTimeMillis() - connectedAt) / 1000;
+        String who = getUser() != null ? " user=" + getUser() : (name.isEmpty() ? "" : " name=" + name);
+        return "[" + connectionID + "] " + getClientIP() + ":" + port + who + " up " + secs + "s, in " + bytesIn + "B, out " + bytesOut + "B";
+    }
+
+    public String toShortString() {
+        return "[" + connectionID + "] " + getClientIP() + (getUser() != null ? " (" + getUser() + ")" : "");
     }
 }

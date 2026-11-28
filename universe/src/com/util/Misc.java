@@ -107,7 +107,6 @@ public class Misc {
     }
 
     public static void setField(Class k, Object o, String f, Object to) {
-        System.out.println("Set field["+f+"] = "+to);
         try {
             Field F = k.getDeclaredField(f); //nope not this ...
             F.setAccessible(true);

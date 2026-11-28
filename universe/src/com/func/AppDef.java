@@ -1,24 +1,8 @@
 package com.func;
 
-import com.Main;
-
+/** The {@code app-id:name} line: the application's name. */
 public class AppDef extends ConfFunction {
-
-    //String appName;
-    public AppDef(String appname) {
-        super("AppDef",new String[]{appname});
-        //appName=appname;
+    public AppDef(String name, String[] args, int line) {
+        super(name, args, line);
     }
-
-    public void execute() {
-       // System.out.println("app name: "+args(0));
-        if (args(0).length()>0)
-            Main.launcher.setApplicationName(args(0));
-    }
-
-    public String toString() {
-        return "AppDef("+args(0)+")";
-    }
-
-
 }

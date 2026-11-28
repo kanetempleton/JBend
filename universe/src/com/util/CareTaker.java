@@ -1,55 +1,50 @@
 package com.util;
 
 import com.Main;
-import com.db.*;
-import com.console.*;
+import com.console.Console;
+import com.db.DatabaseManager;
+import com.db.DatabaseUtility;
+import com.db.ServerQuery;
 
-public class CareTaker implements Runnable {
+/**
+ * A background thread that keeps a long-running server healthy. Every interval
+ * it runs a trivial query, which keeps the database connection from idling out
+ * (and reopens it if it already has), and prints one line of vital signs to the
+ * log.
+ */
+public class CareTaker extends DatabaseUtility implements Runnable {
 
-    private long breakTime;
-    private boolean ready;
+    private final long intervalMs;
 
-    public CareTaker(long freq) {
-        breakTime=freq;
-        ready=false;
+    /** @param intervalMs time between checks, in milliseconds; at least one second */
+    public CareTaker(long intervalMs) {
+        this.intervalMs = Math.max(1000, intervalMs);
     }
 
-    @Override
     public void run() {
-        Console.output("Server caretaker started successfully!");
+        Console.output("CareTaker", "Checking in every " + (intervalMs / 1000) + "s.");
         Main.launcher.nextStage();
         while (true) {
-            doStuff();
             try {
-                Thread.sleep(breakTime);
-            } catch (Exception e) {
-                e.printStackTrace();
+                Thread.sleep(intervalMs);
+            } catch (InterruptedException e) {
+                return;
             }
+            final DatabaseManager db = Main.launcher.databaseManager();
+            if (db != null) {
+                new ServerQuery(this, "SELECT 1") {
+                    public void done() {
+                        if (failed())
+                            Console.output("CareTaker", "Database check failed: " + error());
+                    }
+                };
+            }
+            Runtime rt = Runtime.getRuntime();
+            long usedMb = (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024);
+            Console.output("CareTaker", "up " + Main.launcher.uptimeString() + ", " + Main.launcher.totalConnections() + " connections, "
+                    + usedMb + " MB heap" + (db != null ? ", " + db.queriesRun() + " queries (" + db.queryErrors() + " failed)" : ""));
         }
     }
 
-    private void doStuff() {
-        if (!ready) {
-            ready = true;
-        }
-        else {
-           // Main.launcher.databaseManager().query(null,"select value from settings where name='dummyQuery';");
-            new ServerQuery(Main.launcher.getLoginHandler(),"select value from settings where name='dummyQuery';",false) {
-                public void done() {
-                    if (this.getResponse()==null || this.getResponse().length() <=0 ) {
-                        System.out.println("database connection problems... attempting restart");
-                        System.out.println("rofl jk exit");
-                        System.exit(1);
-                        //Main.launcher.databaseManager().resetConnection();
-                        //Main.launcher.realoadDatabaseManager();//databaseManager().connectToDatabase();
-                    } else if (this.getResponse().equals("value=420 OK")) {
-                        System.out.println("database alive check OK");
-                    } else {
-                        Console.output("query worked but bad response wtf");
-                        Main.launcher.databaseManager().resetConnection();
-                    }
-                }
-            };
-        }
-    }
+    public void serverAction(ServerQuery q) { }
 }

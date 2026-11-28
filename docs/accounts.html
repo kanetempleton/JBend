@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Accounts and sessions - JBend documentation</title>
+<link rel="stylesheet" href="docs.css">
+</head>
+<body>
+<noscript><p style="padding:8px 14px"><a href="index.html">JBend documentation: all pages</a></p></noscript>
+<main>
+<h1>Accounts and sessions</h1>
+<p class="kind">com.server.login.LoginHandler</p>
+<p>A <code>login</code> block (after a <code>dataserver</code> block) gives the application user accounts. JBend creates three tables
+(<code>jbend_users</code>, <code>jbend_sessions</code>, <code>jbend_bans</code>) and the web server gains four endpoints.</p>
+<pre>dataserver:
+source env:DB_DSN
+
+login:
+sessions 7d</pre>
+
+<h2>The endpoints</h2>
+<p>Requests are ordinary form posts; answers are JSON.</p>
+<div class="tablewrap"><table>
+<tr><th>Request</th><th>Fields</th><th>Answer</th></tr>
+<tr><td><code>POST /api/register</code></td><td><code>username</code>, <code>password</code>, optional <code>email</code></td><td><code>{"ok":true,"code":"ok","message":"Account created.","user":"kane"}</code> and a session cookie</td></tr>
+<tr><td><code>POST /api/login</code></td><td><code>username</code>, <code>password</code></td><td>The same shape, with a session cookie on success</td></tr>
+<tr><td><code>POST /api/logout</code></td><td>none</td><td><code>{"ok":true}</code>; the session is ended</td></tr>
+<tr><td><code>GET /api/me</code></td><td>none</td><td><code>{"user":"kane"}</code> or <code>{"user":null}</code></td></tr>
+</table></div>
+<pre>fetch('/api/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: 'username=' + encodeURIComponent(u) + '&amp;password=' + encodeURIComponent(p)
+}).then(r =&gt; r.json()).then(r =&gt; { if (!r.ok) alert(r.message); });</pre>
+<p>When <code>ok</code> is false, <code>code</code> says why and <code>message</code> is a sentence you can show:</p>
+<div class="tablewrap"><table>
+<tr><th>code</th><th>Meaning</th><th>HTTP status</th></tr>
+<tr><td><code>invalid</code></td><td>Wrong username or password. Deliberately does not say which.</td><td>400</td></tr>
+<tr><td><code>taken</code></td><td>The username is in use.</td><td>400</td></tr>
+<tr><td><code>bad-username</code></td><td>Usernames are 3 to 20 letters, digits or underscores.</td><td>400</td></tr>
+<tr><td><code>bad-password</code></td><td>Passwords are 6 to 72 characters.</td><td>400</td></tr>
+<tr><td><code>locked</code></td><td>Too many failed logins, or too many registrations from one address.</td><td>429</td></tr>
+<tr><td><code>banned</code></td><td>The account is banned.</td><td>400</td></tr>
+<tr><td><code>closed</code></td><td>Registration is turned off.</td><td>400</td></tr>
+<tr><td><code>origin</code></td><td>The request came from a page on another site.</td><td>403</td></tr>
+<tr><td><code>error</code></td><td>The database is unavailable.</td><td>500</td></tr>
+</table></div>
+
+<h2>Knowing who is asking</h2>
+<ul>
+<li>In an HTTP handler: <code>req.user()</code>.</li>
+<li>On a WebSocket: <code>c.getUser()</code>, set from the cookie sent with the handshake.</li>
+<li>Anywhere, from a token: <code>Main.launcher.getLoginHandler().sessionUser(token)</code>.</li>
+</ul>
+<p>All three return null for a visitor who is not logged in.</p>
+
+<h2 id="verify">Using the login handler directly</h2>
+<p>For logins that do not go through the endpoints, such as a username and password sent over a game socket:</p>
+<pre>LoginHandler login = Main.launcher.getLoginHandler();
+login.verify(username, password, c.getClientIP(), new LoginHandler.Callback() {
+    public void result(LoginHandler.Result r) {
+        if (r.ok)
+            enterGame(c, r.username);
+        else
+            c.sendMessage("loginfail:" + r.message);
+    }
+});</pre>
+<p><code>verify</code> checks the password and applies the lockout but opens no session. <code>login</code> and <code>register</code> take the same
+arguments (plus an email for <code>register</code>) and put a new session token in <code>r.token</code>. Callbacks run on the database thread.</p>
+
+<h2>How it is stored</h2>
+<div class="tablewrap"><table>
+<tr><th>Thing</th><th>How</th></tr>
+<tr><td>Passwords</td><td>PBKDF2-HMAC-SHA256, 120,000 iterations, a random 16-byte salt per account, stored as <code>pbkdf2$120000$salt$hash</code>. They cannot be read back, by you or by anyone who copies the table.</td></tr>
+<tr><td>Sessions</td><td>A random 256-bit token. The browser holds it in an <code>HttpOnly</code>, <code>SameSite=Lax</code> cookie named <code>jbend_session</code> (also <code>Secure</code> when the request arrived over HTTPS through a proxy). The database holds only the token's SHA-256, so a leaked sessions table cannot be used to log in.</td></tr>
+<tr><td>Restarts</td><td>Live sessions are loaded at startup; users stay logged in across a restart.</td></tr>
+</table></div>
+
+<h2>Protections</h2>
+<ul>
+<li><b>Lockout.</b> Five wrong passwords for one account from one address lock that pair for five minutes.</li>
+<li><b>Registration limit.</b> Five new accounts per address per hour.</li>
+<li><b>Cross-site requests.</b> A login or registration posted from a page on another site is refused, and the cookie is not sent on cross-site posts.</li>
+<li><b>Bans.</b> A banned account cannot log in and its sessions stop working. A banned address cannot connect to any JBend server.</li>
+</ul>
+<pre>ban user spammer        ban ip 203.0.113.9
+unban user spammer      bans</pre>
+<p>Bans typed into the console take effect at once, including on connections that are already open, and are kept in the database.</p>
+
+<h2>Privileges</h2>
+<p>Each account has an integer <code>privileges</code> column, 0 by default, returned in <code>Result.privileges</code> on login. JBend attaches no
+meaning to it; use it for roles of your own, and set it with SQL.</p>
+
+<div class="note"><b>Coming from JBend 1.x?</b> Version 1 kept passwords encrypted with a key that was in the source code, and identified users by a
+cookie containing their name. Neither survives in 2.0. Accounts now live in new tables (<code>jbend_users</code>, not <code>users</code>) and old
+accounts are not carried over: 1.x passwords cannot be converted to hashes without knowing them, so users register again.</div>
+</main>
+<script src="docs.js"></script>
+</body>
+</html>

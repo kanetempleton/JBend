@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Configuration reference - JBend documentation</title>
+<link rel="stylesheet" href="docs.css">
+</head>
+<body>
+<noscript><p style="padding:8px 14px"><a href="index.html">JBend documentation: all pages</a></p></noscript>
+<main>
+<h1>Configuration reference</h1>
+<p class="kind">config/application.conf, config/routes.cfg, config/version.conf</p>
+<p>A JBend application is defined by <code>config/application.conf</code>, read once at startup from the directory
+the program is started in. <code>com.Main</code> contains no application logic at all; change this file and you have
+a different application.</p>
+
+<h2 id="syntax">Syntax</h2>
+<pre># A comment runs to the end of the line.
+app-id:my-app                 # the application's name
+
+debug 1                       # a top-level setting
+
+webserver:                    # a block: a name and a colon, alone on a line
+listen 8080                   # a setting: a name, then its arguments
+home "my pages"               # quotes keep spaces together
+
+dataserver:                   # the blank line above ended the webserver block
+source env:DB_DSN             # the value of the environment variable DB_DSN</pre>
+<ul>
+<li>A block ends at a blank line, at the next block, or at the end of the file. A line holding only a comment does not end a block.</li>
+<li><code>#</code> starts a comment at the beginning of a line or after a space, so <code>a#b</code> is one word.</li>
+<li>Indentation is ignored.</li>
+<li><code>env:NAME</code> as a whole argument is replaced by that environment variable. <code>${NAME}</code> works inside an argument, and <code>${NAME:-fallback}</code> supplies a default. A variable that is not set, with no fallback, is an error.</li>
+<li>Blocks start <b>in the order written</b>. Put <code>dataserver</code> first, then <code>login</code>, then the servers.</li>
+<li>A block may appear more than once (two web servers on two ports, several <code>app</code> blocks).</li>
+<li>Any line JBend does not understand stops the startup with the line number and a description. Nothing starts half-configured.</li>
+</ul>
+
+<h2 id="top">Top-level lines</h2>
+<div class="tablewrap"><table>
+<tr><th>Line</th><th>Meaning</th></tr>
+<tr><td><code>app-id:<i>name</i></code></td><td>The application's name, shown in the log and in <code>/api/status</code>.</td></tr>
+<tr><td><code>set <i>name</i> <i>value</i></code></td><td>A setting for your own code to read with <code>Main.launcher.setting("name", "default")</code>.</td></tr>
+<tr><td><code>debug <i>0|1|2</i></code></td><td>Extra logging: 1 logs connections opening and closing, 2 also logs every message. Default 0.</td></tr>
+</table></div>
+
+<h2 id="dataserver">dataserver</h2>
+<p>The connection to MySQL or MariaDB and the thread that runs queries. See <a href="database.html">Database and queries</a>.</p>
+<div class="tablewrap"><table>
+<tr><th>Setting</th><th>Meaning</th></tr>
+<tr><td><code>source <i>dsn</i></code></td><td>Everything in one string. Either <code>user:password@tcp(host:3306)/database</code> (the Go MySQL driver's format) or <code>mysql://user:password@host:3306/database</code>. Usually <code>source env:DB_DSN</code>, so the password is not in the file.</td></tr>
+<tr><td><code>source <i>host</i> <i>database</i></code></td><td>Host (optionally <code>host:port</code>) and database name, with the login given by <code>credentials</code>.</td></tr>
+<tr><td><code>credentials <i>user</i> <i>password</i></code></td><td>Database login. Quote the password if it contains spaces or <code>#</code>.</td></tr>
+<tr><td><code>prefix <i>text</i></code></td><td>Prefix for the tables JBend creates for itself. Default <code>jbend_</code>, giving <code>jbend_users</code>, <code>jbend_sessions</code>, <code>jbend_bans</code>, so JBend can share a database with another application.</td></tr>
+</table></div>
+
+<h2 id="login">login</h2>
+<p>Accounts and sessions. Needs a <code>dataserver</code> block before it. See <a href="accounts.html">Accounts and sessions</a>.</p>
+<div class="tablewrap"><table>
+<tr><th>Setting</th><th>Meaning</th></tr>
+<tr><td><code>sessions <i>duration</i></code></td><td>How long a login lasts: <code>90</code> (seconds), <code>30m</code>, <code>12h</code>, <code>7d</code>. Default <code>7d</code>.</td></tr>
+<tr><td><code>registration <i>open|closed</i></code></td><td>Whether new accounts can be created. Default <code>open</code>.</td></tr>
+</table></div>
+
+<h2 id="shared">Settings every server block accepts</h2>
+<div class="tablewrap"><table>
+<tr><th>Setting</th><th>Meaning</th></tr>
+<tr><td><code>listen <i>port</i></code></td><td>Required. The port to listen on.</td></tr>
+<tr><td><code>bind <i>address</i></code></td><td>Listen on one address only. <code>bind 127.0.0.1</code> makes the server reachable from this machine alone, which is what you want behind a reverse proxy. Default: every interface.</td></tr>
+<tr><td><code>max-connections <i>n</i></code></td><td>Simultaneous connections allowed. Default 1000.</td></tr>
+<tr><td><code>handler <i>class</i></code></td><td>Your subclass of the block's protocol (not for <code>bridge</code> or <code>proxy</code>). It needs a public constructor taking <code>(String home, int port)</code> or <code>(int port)</code>.</td></tr>
+</table></div>
+
+<h2 id="webserver">webserver</h2>
+<p>An HTTP server. See <a href="http.html">Web server</a>.</p>
+<div class="tablewrap"><table>
+<tr><th>Setting</th><th>Meaning</th></tr>
+<tr><td><code>home <i>directory</i></code></td><td>The directory files are served from. Default <code>res/front/</code>.</td></tr>
+<tr><td><code>route <i>url</i> <i>file</i></code></td><td>Serve a file (a path under <code>home</code>) at a URL: <code>route /play /game/play.html</code>.</td></tr>
+<tr><td><code>routes <i>file</i></code></td><td>A file of routes to load. Default <code>routes.cfg</code>; a missing file is not an error.</td></tr>
+<tr><td><code>mount <i>prefix</i> <i>directory</i></code></td><td>Serve another directory under a URL prefix: <code>mount /docs ../docs</code>.</td></tr>
+<tr><td><code>upgrade <i>path</i> <i>port</i></code></td><td>Pass WebSocket handshakes for this path to the WebSocket server or bridge on that local port, so pages use one port for everything.</td></tr>
+<tr><td><code>set <i>name</i> <i>value</i></code></td><td>A page variable. <code>{{jbend:name}}</code> in a served HTML, JS or CSS file becomes the value.</td></tr>
+<tr><td><code>max-body <i>bytes</i></code></td><td>Largest request body accepted. Default 1048576 (1 MB).</td></tr>
+<tr><td><code>status <i>on|off</i></code></td><td>Whether <code>/api/status</code> is served. Default <code>on</code>.</td></tr>
+</table></div>
+
+<h2 id="websocket">websocket</h2>
+<p>A WebSocket server. Without a handler it echoes. See <a href="websocket.html">WebSocket server</a>.</p>
+<div class="tablewrap"><table>
+<tr><th>Setting</th><th>Meaning</th></tr>
+<tr><td><code>origin <i>host</i> ...</code></td><td>Only accept connections from pages on these hosts (subdomains included). Without it, any page may connect.</td></tr>
+<tr><td><code>ping <i>duration</i></code></td><td>How often idle clients are pinged. Default <code>25s</code>, which keeps connections alive through proxies. <code>0</code> turns pings off.</td></tr>
+<tr><td><code>idle <i>duration</i></code></td><td>Close clients that have sent no message for this long. Default: never.</td></tr>
+</table></div>
+
+<h2 id="tcp">tcp</h2>
+<p>A TCP server. Without a handler it is a line-based echo server. See <a href="tcp.html">TCP, bridge and proxy</a>.</p>
+<div class="tablewrap"><table>
+<tr><th>Setting</th><th>Meaning</th></tr>
+<tr><td><code>greeting <i>text</i></code></td><td>Every client must send this exact line first or be disconnected.</td></tr>
+</table></div>
+
+<h2 id="bridge">bridge</h2>
+<p>A WebSocket server that relays each connection to a TCP server, so browsers can reach one.
+Also accepts <code>origin</code>, <code>ping</code> and <code>idle</code>.</p>
+<div class="tablewrap"><table>
+<tr><th>Setting</th><th>Meaning</th></tr>
+<tr><td><code>target <i>host</i> <i>port</i></code></td><td>Required. The TCP server to relay to. <code>target 9000</code> alone means this machine.</td></tr>
+<tr><td><code>mode <i>binary|text</i></code></td><td>How data from the TCP side is sent to the browser. Default <code>binary</code>.</td></tr>
+</table></div>
+
+<h2 id="proxy">proxy</h2>
+<p>A reverse proxy that picks a backend port by the request's <code>Host</code> header.</p>
+<div class="tablewrap"><table>
+<tr><th>Setting</th><th>Meaning</th></tr>
+<tr><td><code>map <i>host</i> <i>port</i></code></td><td>Send requests for this host name to this local port.</td></tr>
+<tr><td><code>default <i>port</i></code></td><td>Where requests for any other host go. Without it they get a 502.</td></tr>
+<tr><td><code>backend <i>address</i></code></td><td>The machine the backends are on. Default <code>127.0.0.1</code>.</td></tr>
+</table></div>
+
+<h2 id="app">app</h2>
+<p>A thread of your own. See <a href="architecture.html#app">Your own thread</a>.</p>
+<div class="tablewrap"><table>
+<tr><th>Setting</th><th>Meaning</th></tr>
+<tr><td><code>class <i>name</i></code></td><td>Required. A class that implements <code>Runnable</code> (or extends <code>NetApplication</code>) and has a public no-argument constructor.</td></tr>
+<tr><td><code>name <i>text</i></code></td><td>The thread's name in the log. Default: the class name.</td></tr>
+<tr><td><code>set <i>name</i> <i>value</i></code></td><td>Same as a top-level <code>set</code>; kept next to the class that reads it.</td></tr>
+</table></div>
+
+<h2 id="caretaker">caretaker and console</h2>
+<div class="tablewrap"><table>
+<tr><th>Block</th><th>Setting</th><th>Meaning</th></tr>
+<tr><td><code>caretaker:</code></td><td><code>interval <i>duration</i></code></td><td>How often the caretaker checks the database connection and logs vital signs. Default <code>5m</code>.</td></tr>
+<tr><td><code>console:</code></td><td><code>off</code></td><td>Do not read commands from the terminal. The console is on unless this is given; with no terminal attached it stops by itself.</td></tr>
+</table></div>
+
+<h2 id="routes">config/routes.cfg</h2>
+<p>Routes can also be kept in their own file, one per line. Point the web server at it with <code>routes config/routes.cfg</code>.</p>
+<pre># URL on the left, file under the home directory on the right
+/login -> /pages/login/login.html
+/play  -> /game/play.html</pre>
+
+<h2 id="version">config/version.conf</h2>
+<p>One line: your application's version. It is shown at startup and in <code>/api/status</code>, and is available as
+<code>Main.launcher.appVersion()</code>. The file is optional.</p>
+<pre>1.0.0</pre>
+
+<h2 id="full">A full example</h2>
+<p>The configuration of the <a href="../demo/">live demo</a>, which runs two games in one process:</p>
+<pre>app-id:jbend-demo
+
+dataserver:
+source env:DB_DSN
+prefix jbend_
+
+login:
+sessions 7d
+
+webserver:
+listen 8090
+bind 127.0.0.1
+home pages
+mount /jbgame build/jbgame
+mount /game2018 build/game2018
+mount /docs build/docs
+upgrade /ws/jbgame 8091
+upgrade /ws/game2018 8092
+set jbgame-ws ../../../ws/jbgame
+
+websocket:
+listen 8091
+bind 127.0.0.1
+handler com.game.net.GameSocket
+origin kanetempleton.com localhost 127.0.0.1
+max-connections 150
+
+app:
+class com.game.Engine
+name JBGame
+
+app:
+class server.Embedded
+name Game2018
+
+bridge:
+listen 8092
+bind 127.0.0.1
+target 127.0.0.1 10018
+origin kanetempleton.com localhost 127.0.0.1
+
+caretaker:
+interval 30m</pre>
+</main>
+<script src="docs.js"></script>
+</body>
+</html>

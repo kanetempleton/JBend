@@ -1,41 +1,28 @@
-
 <!doctype html>
-<html>
+<html lang="en">
 <head>
-  <title>JBend - Java Backend Project</title>
-</head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JBend is running</title>
 <style>
-h1 {
-    color: maroon;
-}
-h2,h3 {
-    color: brown;
-}
-body {
-    background-color: oldlace;
-}
-a {
-    color: maroon;
-}
+body { margin: 0; background: #131922; color: #e9e6dd; font: 15px/1.6 ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+main { max-width: 640px; margin: 0 auto; padding: 48px 20px; }
+h1 { font-size: 26px; margin: 0 0 8px; }
+a { color: #7cc0ff; }
+code { background: #0c1118; padding: 1px 5px; }
+li { margin: 6px 0; }
 </style>
+</head>
 <body>
-    <h1>JBend - API Home</h1>
-    <p>This page is the root directory for the JBend API.</p>
-    <ul>
-        <li><a href="pages/api/com/info.html">com</a> - Base package</li>
-        <li style="color:red"><a href="pages/api/com/server/info.html">com.server</a> - Networking (not written yet)</li>
-        <li style="color:red"><a href="pages/api/com/db/info.html">com.db</a> - Database (not written yet)</li>
-        <li style="color:red"><a href="pages/api/com/console/info.html">com.console</a> - Server console and commands (not written yet)</li>
-        <li style="color:red"><a href="pages/api/com/util/info.html">com.util</a> - Utilities (not written yet)</li>
-    </ul>
-</body>
-&nbsp;
-&nbsp;
-&nbsp;
-<p style="color:maroon">See also:</p>
+<main>
+<h1>JBend is running</h1>
+<p>This page is <code>universe/res/front/index.html</code>, served by the <code>webserver</code> block in
+<code>universe/config/application.conf</code>. Replace it with your own.</p>
 <ul>
-    <li><a href="pages/dev/index.html">JBend Development Blog</a></li>
-    <li><a href="https://github.com/kanetempleton/JBend">JBend Source Code</a></li>
-    <li><a href="https://github.com/kanetempleton/JBGame">JBend Multiplayer Game Source Code</a></li>
+<li><a href="api/status">api/status</a> shows what this server is doing, as JSON.</li>
+<li><a href="https://kanetempleton.com/JBend/docs/">Documentation</a>: getting started, the config file, the API.</li>
+<li><a href="https://kanetempleton.com/JBend/demo/">Live demo</a>: two multiplayer games running on JBend.</li>
 </ul>
+</main>
+</body>
 </html>

@@ -1,590 +1,552 @@
 package com.server;
 
-import java.io.DataOutputStream;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.ByteBuffer;
+import java.nio.channels.CancelledKeyException;
 import java.nio.channels.SelectionKey;
 import java.nio.channels.Selector;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
-import java.nio.charset.Charset;
-import java.util.*;
-import com.server.entity.ServerConnection;
-import com.console.Console;
-import com.server.protocol.*;
-import com.db.*;
-import com.server.web.*;
-import com.util.*;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Iterator;
+import java.util.LinkedList;
+import java.util.List;
+
 import com.Main;
+import com.console.Console;
+import com.db.DatabaseLock;
+import com.db.DatabaseManager;
+import com.server.entity.ServerConnection;
+import com.server.protocol.Protocol;
+import com.util.ConnectionManager;
 
-
+/**
+ * A non-blocking TCP server: one thread, one {@link Selector}, any number of
+ * connections. Everything JBend serves (plain TCP, HTTP, WebSocket, the bridge,
+ * the proxy) is one of these with a different {@link Protocol} plugged in.
+ *
+ * <p>The server only moves bytes. When data arrives it hands the bytes to its
+ * protocol ({@link Protocol#receive}); whatever the protocol sends back is
+ * queued on the connection and written as the socket allows, so a slow client
+ * never stalls the others and a large response is never cut short.</p>
+ *
+ * <p>Sending to a connection and dropping one are safe from any thread.
+ * Database callbacks and game loops do both.</p>
+ */
 public class Server implements Runnable {
 
-    private int port;
-    private Protocol activeProtocol;
+    /** Size of the buffer one read can fill. Larger messages arrive over several reads. */
+    public static final int MESSAGE_BUFFER_SIZE = 16384;
+    /** Default cap on simultaneous connections for one server. */
+    public static final int MAX_CONNECTIONS = 1000;
+    /** How long {@code select()} waits before the server does its housekeeping, in milliseconds. */
+    public static final int SELECT_TIMEOUT_MS = 250;
+    /** A connection with more than this many unsent bytes queued is dropped. */
+    public static final int MAX_QUEUED_BYTES = 32 * 1024 * 1024;
 
-    private int numConnections,nextConnectionID; //connection management stuff
-    private LinkedList<Integer> recycledIDs;
+    private static final int DEFAULT_PING_TTR = 5000;
+    private static final int DEFAULT_PING_GAP_TIME = 30000;
+
+    public static DatabaseLock dbLock = new DatabaseLock();
+    /** 0 = quiet, 1 = connections, 2 = every message. Set with {@code debug} in the config or the console. */
+    public static int DEBUG_LEVEL = 0;
+
+    private final int port;
+    private final Protocol activeProtocol;
+    private String bindAddress;          // null = every interface
+    private int maxConnections = MAX_CONNECTIONS;
 
     private ServerSocketChannel socketChannel;
-    private ByteBuffer buffer;
     private Selector selector;
+    private final ByteBuffer buffer;
 
-    private ServerConnection connections[];
+    private final Object tableLock = new Object();
+    private ServerConnection[] connections;
+    private final LinkedList<Integer> recycledIDs = new LinkedList<>();
+    private int numConnections, nextConnectionID;
 
-    //private Console console;
-    private DatabaseManager databaseManager;
-
-    public static DatabaseLock dbLock;
-
-    public static boolean sendDatabase;
-    public static String sendDBText;
-
-    private WebPackets webPacketHandler;
-    private ConnectionManager connectionManager;
-
+    private final ConnectionManager connectionManager;
     private long lastTickTime;
-
-    private int messageBufferSize;
-
-    public static final int MESSAGE_BUFFER_SIZE = 16384; //max buffer size per HTTP standard
-
+    private volatile boolean running;
+    private volatile boolean started;
+    private long startedAt;
+    private long totalAccepted;
 
     public Server(Protocol protocol) {
-
-        activeProtocol = protocol;
-        port = protocol.getPort();
-        socketChannel = null;
-        messageBufferSize = MESSAGE_BUFFER_SIZE;
-        buffer = ByteBuffer.allocate(messageBufferSize);
-        selector = null;
-        dbLock = new DatabaseLock();
-        sendDatabase=false;
-        sendDBText = "";
-        webPacketHandler = new WebPackets();
-        lastTickTime=0;
-        connectionManager = new ConnectionManager(protocol.getName());
-
-        /*databaseManager = new DatabaseManager();
-        new Thread(databaseManager).start();*/
-
-
-        numConnections = 0;
-        nextConnectionID=0;
-        recycledIDs = new LinkedList<>();
-        connections = new ServerConnection[MAX_CONNECTIONS];
-        for (int i=0; i<MAX_CONNECTIONS;i++)
-            connections[i]=null;
-
-        //console = null;
-
+        this(protocol, MESSAGE_BUFFER_SIZE);
     }
 
     public Server(Protocol protocol, int bufSize) {
         activeProtocol = protocol;
         port = protocol.getPort();
-        socketChannel = null;
-        messageBufferSize = bufSize;
-        buffer = ByteBuffer.allocate(messageBufferSize);
-        selector = null;
-        dbLock = new DatabaseLock();
-        sendDatabase=false;
-        sendDBText = "";
-        webPacketHandler = new WebPackets();
-        lastTickTime=0;
+        buffer = ByteBuffer.allocate(Math.max(1024, bufSize));
         connectionManager = new ConnectionManager(protocol.getName());
-
-        /*databaseManager = new DatabaseManager();
-        new Thread(databaseManager).start();*/
-
-
-        numConnections = 0;
-        nextConnectionID=0;
-        recycledIDs = new LinkedList<>();
-        connections = new ServerConnection[MAX_CONNECTIONS];
-        for (int i=0; i<MAX_CONNECTIONS;i++)
-            connections[i]=null;
-
+        connections = new ServerConnection[maxConnections];
+        protocol.setServer(this);
     }
 
+    /** Listen on one address only, for example {@code 127.0.0.1} when a reverse proxy sits in front. */
+    public void setBindAddress(String address) {
+        bindAddress = (address == null || address.isEmpty() || address.equals("*") || address.equals("0.0.0.0")) ? null : address;
+    }
 
+    public String getBindAddress() {
+        return bindAddress == null ? "0.0.0.0" : bindAddress;
+    }
 
+    /** Change the connection cap. Only has an effect before the server starts. */
+    public void setMaxConnections(int max) {
+        if (started || max < 1)
+            return;
+        maxConnections = max;
+        connections = new ServerConnection[max];
+    }
 
-    /* run():
-        called when this thread is started
-    */
+    public int getMaxConnections() {
+        return maxConnections;
+    }
+
     public void run() {
-       // initData();
         startServer();
     }
 
-    /* startServer():
-        disconnect the server from the internet and delete hard drive
+    /**
+     * Bind the port and serve until {@link #stop()}. Tells the launcher to
+     * start the next thread once the port is open, or has failed to open, so
+     * one bad port doesn't hold up everything after it.
      */
     public void startServer() {
-
-
-        boolean killServer = false;
-        int xx=0;
-
+        String name = activeProtocol.getName();
         try {
-            if (activeProtocol instanceof HTTP) {
-                ((HTTP)activeProtocol).loadRoutes();
-            }
-            Console.output(activeProtocol.getName()+"","Attempting to start server on port "+port+"...");
-
+            activeProtocol.onServerStart();
             socketChannel = ServerSocketChannel.open();
-            socketChannel.socket().bind(new InetSocketAddress(port));
+            socketChannel.socket().setReuseAddress(true);
+            InetSocketAddress addr = bindAddress == null ? new InetSocketAddress(port) : new InetSocketAddress(bindAddress, port);
+            socketChannel.socket().bind(addr);
             socketChannel.configureBlocking(false);
-
             selector = Selector.open();
             socketChannel.register(selector, SelectionKey.OP_ACCEPT);
-
-
-            Console.output(activeProtocol.getName()+"","Started successfully!");
-            lastTickTime=System.currentTimeMillis()+TIME_BETWEEN_PING_PONG_CHECKS*2;
+        } catch (Exception e) {
+            Console.output(name, "Could not start on " + getBindAddress() + ":" + port + ": " + e.getMessage());
             Main.launcher.nextStage();
+            return;
+        }
+        Console.output(name, "Listening on " + getBindAddress() + ":" + port);
+        running = true;
+        started = true;
+        startedAt = System.currentTimeMillis();
+        lastTickTime = startedAt;
+        Main.launcher.nextStage();
 
-            int i=0;
-            while (!killServer) {
-
-                int numConnects = selector.select(MAX_SIM_CONNECTS); //accept MAX_SIM_CONNECTS incoming connections at a time
-
-                if (numConnects != 0) {
-                    Set keys = selector.selectedKeys(); //current sockets
-                    Iterator it = keys.iterator();
-                    while (it.hasNext()) {
-                        SelectionKey key = (SelectionKey)it.next(); //key to deal with
-
-                        if ((key.readyOps() & SelectionKey.OP_ACCEPT) == SelectionKey.OP_ACCEPT) { //incoming connection
-
-                            Socket s = socketChannel.socket().accept();
-                            String ip = s.getInetAddress().toString();
-                            if (ip.startsWith("/"))
-                                ip = ip.substring(1);
-                            if (Main.launcher.getLoginHandler()!=null) {
-                                if (Main.launcher.getLoginHandler().ipBanned(ip)) {
-                                    Console.output(activeProtocol.getName() + "", "ACCESS ATTEMPT FROM BANNED IP: " + ip);
-                                    disconnect(s);
-                                    continue;
-                                }
-                            }
-                            int con = connectionManager.recordConnectionAttempt(ip);
-                            if (con>1) {
-                                Console.output(activeProtocol.getName()+"","repeat connection from "+ip+" #"+con);
-                            }
-                            if (con<0) {
-                                disconnect(s);
-                                continue;
-                            }
-
-                            SocketChannel sc = s.getChannel();
-                            sc.configureBlocking(false);
-
-                            // Register it with the selector for reading
-                            sc.register(selector, SelectionKey.OP_READ);
-
-
-                            if (!activeProtocol.getName().equals("HTTP"))
-                                registerConnection(s); //register the connection with server
-
-                        } else if ((key.readyOps() & SelectionKey.OP_READ) == SelectionKey.OP_READ) { //incoming data
-                            SocketChannel sc = (SocketChannel) key.channel();
-
-                            try {
-                                sc = (SocketChannel) key.channel(); //clear the buffer
-                                buffer.clear();
-                                buffer.put(new byte[1024]);
-                                buffer.clear();
-                                sc.read(buffer);
-                                buffer.flip();
-
-                                //read data from buffer
-                                if (buffer.limit() != 0) {
-                                    if (activeProtocol.getName().equals("HTTP")) {
-                                        Socket s = sc.socket();
-                                        registerConnection(s);
-                                    }
-                                    String data = new String(buffer.array(), Charset.forName("UTF-8"));
-                                    //if (!this.getAPI().getName().equals("WebSocket"))
-                                     //   System.out.println("Received message from " + sc.socket().toString() /*data*/  + ">");
-                                    ServerConnection cur = getConnection(sc.socket());
-                                    processIncomingMessage(cur,data);
-                                }
-                                // remove dead connections from selector and close
-                                if (buffer.limit() == 0) {
-                                    key.cancel();
-                                    Socket s = null;
-                                    try {
-                                        s = sc.socket();
-                                        s.close();
-                                    } catch (IOException ie) {
-                                        System.err.println("Error closing socket " + s + ": " + ie);
-                                    }
-                                }
-
-                            } catch (IOException ie) {
-                                System.out.println(ie);
-                                Socket sss = sc.socket();
-                                try {
-                                    Console.output(activeProtocol.getName()+"","Closing corrupted socket: "+sss);
-                                    sss.close();
-                                } catch (Exception eie) {
-                                    Console.output(activeProtocol.getName()+"","Error closing socket " + sss + ": " + eie);
-                                }
-                                Console.output(activeProtocol.getName()+"","Corrupted socket channel " + sc);
-                            }
+        while (running) {
+            try {
+                selector.select(SELECT_TIMEOUT_MS);
+                Iterator<SelectionKey> it = selector.selectedKeys().iterator();
+                while (it.hasNext()) {
+                    SelectionKey key = it.next();
+                    it.remove();
+                    try {
+                        if (!key.isValid())
+                            continue;
+                        if (key.isAcceptable()) {
+                            accept();
+                        } else {
+                            if (key.isValid() && key.isReadable())
+                                read(key);
+                            if (key.isValid() && key.isWritable())
+                                flush((ServerConnection) key.attachment());
                         }
+                    } catch (CancelledKeyException e) {
+                        // the connection was dropped while we were looking at it
                     }
-                    keys.clear();
                 }
-
-                tick(); //extra server logic
+                tick();
+            } catch (IOException e) {
+                Console.output(name, "Selector error: " + e.getMessage());
+            } catch (Exception e) {
+                // one bad connection must never take the server down
+                e.printStackTrace();
             }
-            //end of server loop; shut down stuff
-
-            System.out.println("Shutting down server...");
+        }
+        try {
             socketChannel.close();
+            selector.close();
+        } catch (IOException e) { /* shutting down anyway */ }
+        Console.output(name, "Stopped.");
+    }
 
-        } catch (IOException ex) {
-            ex.printStackTrace();
-            System.out.println("Server has encountered IOException.");
+    /** Stop accepting and close every connection. */
+    public void stop() {
+        dropAllConnections();
+        running = false;
+        if (selector != null)
+            selector.wakeup();
+    }
+
+    // ------------------------------------------------------------ accepting
+
+    private void accept() throws IOException {
+        SocketChannel sc = socketChannel.accept();
+        if (sc == null)
+            return;
+        totalAccepted++;
+        String ip = sc.socket().getInetAddress().getHostAddress();
+        boolean local = sc.socket().getInetAddress().isLoopbackAddress();
+
+        if (Main.launcher.getLoginHandler() != null && Main.launcher.getLoginHandler().ipBanned(ip)) {
+            Console.output(activeProtocol.getName(), "Refused banned address " + ip);
+            sc.close();
+            return;
+        }
+        // Flood protection per address. Loopback is exempt: behind a reverse
+        // proxy every visitor arrives from 127.0.0.1.
+        if (!local && connectionManager.recordConnectionAttempt(ip) < 0) {
+            sc.close();
+            return;
+        }
+
+        sc.configureBlocking(false);
+        sc.socket().setTcpNoDelay(true);
+        ServerConnection c = new ServerConnection(this, sc);
+        if (!register(c)) {
+            Console.output(activeProtocol.getName(), "Server is full (" + maxConnections + "). Refused " + ip);
+            sc.close();
+            return;
+        }
+        c.setKey(sc.register(selector, SelectionKey.OP_READ, c));
+        c.setNextPing(System.currentTimeMillis() + DEFAULT_PING_GAP_TIME);
+        debug(1, "Connection " + c.getConnectionID() + " opened from " + ip);
+        activeProtocol.onConnect(c);
+    }
+
+    private boolean register(ServerConnection c) {
+        synchronized (tableLock) {
+            int id;
+            if (nextConnectionID < maxConnections)
+                id = nextConnectionID++;
+            else if (!recycledIDs.isEmpty())
+                id = recycledIDs.removeFirst();
+            else
+                return false;
+            connections[id] = c;
+            c.setConnectionID(id);
+            numConnections++;
+            return true;
         }
     }
 
-    //Communication methods
+    // -------------------------------------------------------------- reading
 
-    /* processIncomingMessage(c,data):
-        handle data when it is received from a client.
-     */
-    private void processIncomingMessage(ServerConnection c, String data) {
-        if (activeProtocol != null)
-            activeProtocol.processPacket(c, data);
-    }
-
-
-
-    //Various message to client methods
-
-
-    /* messageToClient(s,<String> mes):
-        send message to a client thru their socket connection in form of string
-     */
-    public void messageToClient(Socket s, String mes) {
-        if (s==null)
-            return;
+    private void read(SelectionKey key) {
+        ServerConnection c = (ServerConnection) key.attachment();
+        SocketChannel sc = (SocketChannel) key.channel();
+        int n;
         try {
-            DataOutputStream outStream = new DataOutputStream(s.getChannel().socket().getOutputStream());
-            ByteBuffer bytebuf = ByteBuffer.wrap(mes.getBytes());
-            s.getChannel().write(bytebuf);
-        } catch (IOException ex) {
-            System.out.println("Error sending message: "+mes);
-        }
-    }
-    /* messageToClient(s,<byte[]> mes):
-        send message to a client thru their socket connection in form of byte array
-     */
-    public void messageToClient(Socket s, byte[] mes) {
-        if (s==null)
-            return;
-        try {
-            DataOutputStream outStream = new DataOutputStream(s.getChannel().socket().getOutputStream());
-       //     Console.log("[DEBUG] messageToClient(s,mes) with mes size = "+mes.length);
-
-            ByteBuffer bytebuf = ByteBuffer.wrap(mes);
-
-            ByteBuffer b2 = ByteBuffer.allocateDirect(mes.length);
-            b2.put(mes);
-            //Console.log("[DEBUG] byte buffer is direct? "+b2.isDirect());
-//            Console.log("[DEBUG] b1 array size = "+bytebuf.array().length+"; capacity = "+bytebuf.capacity()+"; limit = "+bytebuf.limit()+" readOnly = "+bytebuf.isReadOnly());
-
-           // Console.log("[DEBUG] b2 array size = "+b2.array().length+"; capacity = "+b2.capacity()+"; limit = "+b2.limit()+" readOnly = "+b2.isReadOnly());
-
-            s.getChannel().write(bytebuf);
-
-        } catch (Exception ex) {
-            ex.printStackTrace();
-        }
-    }
-    /* messageToClient(c,mes):
-        send message to a client thru their connection object.
-        only takes string arguments.
-     */
-    public void messageToClient(ServerConnection c, String msg) {
-        messageToClient(c.getSocket(),msg);
-    }
-
-
-
-    // Connection methods
-
-    /* registerConnection(s):
-        create a connection object attached to socket connection s
-        should probably change id system to something based on
-        hashing client ports
-     */
-
-    public static final int DEBUG_LEVEL = 2;
-
-    public void debug(int l, String m) {
-        if (DEBUG_LEVEL>=l)
-            Console.output(activeProtocol.getName()+"",m);
-    }
-    public static void debug_global(int l, String m) {
-        if (DEBUG_LEVEL>=l)
-            Console.output(m);
-    }
-    
-    private void registerConnection(Socket s) {
-        if (s==null || nextConnectionID<0) {
-            System.out.println("register connect failure");
-            System.out.println("nextCon,numCon,MAXCON:"+nextConnectionID+","+numConnections+","+MAX_CONNECTIONS);
-            return;
-        }
-        debug(1,"Attempting to register connection for "+s.toString()+"...");
-        ServerConnection c = new ServerConnection(this,s);
-        numConnections++;
-        //System.out.println("nextCon,numCon,MAXCON:"+nextConnectionID+","+numConnections+","+MAX_CONNECTIONS);
-        if (nextConnectionID<MAX_CONNECTIONS) {
-            connections[nextConnectionID] = c;
-            c.setConnectionID(nextConnectionID++);
-            if (this.getAPI().getName().equals("WebSocket"))
-                c.setState(WebSocket.HANDSHAKE_INCOMPLETE);
-            Console.output(activeProtocol.getName()+"","Registered new connectionID="+c.getConnectionID()+" to "+s.toString());
-            c.setNextPing(System.currentTimeMillis()+DEFAULT_PING_GAP_TIME);
-        }
-        else if (recycledIDs.size() > 0) { //all ids will be recycled at this point
-            System.out.println("Recycle!");
-            int next = recycledIDs.removeFirst();
-            if (next<0||next>=connections.length)
-                return;
-            while (connections[next]!=null) {
-                if (recycledIDs.size()==0) {
-                    System.out.println("The server is full. Connection rejected.");
-                    dropConnection(c);
-                    return;
-                }
-                else
-                    next = recycledIDs.removeFirst();
-            }
-            if (next<0||next>=connections.length)
-                return;
-            connections[next]=c;
-            c.setConnectionID(next);
-            if (this.getAPI().getName().equals("WebSocket"))
-                c.setState(WebSocket.HANDSHAKE_INCOMPLETE);
-            System.out.println("Registered recycled connectionID="+c.getConnectionID()+" to "+s.toString());
-            c.setNextPing(System.currentTimeMillis()+DEFAULT_PING_GAP_TIME);
-        }
-        else {
-            System.out.println("The server is full. Connection rejected.");
-            dropConnection(c);
-            return;
-        }
-    }
-
-    /* disconnect(s):
-        disconnect a tcp socket connection.
-        most basic layer of ending a connection.
-     */
-    private void disconnect(Socket s)  {
-        if (s==null)
-            return;
-        try {
-            if (getConnection(s)!=null) {
-                int x = getConnection(s).getConnectionID();
-                connections[x]=null;
-                numConnections--;
-               // nextConnectionID=x;
-                recycledIDs.addLast(x);
-            }
-            if (!activeProtocol.getName().equals("HTTP"))
-                Console.output(activeProtocol.getName()+"","Disconnecting "+s.toString());
-            s.close();
-        } catch (NullPointerException e) {
-            System.out.println("Error disconnecting client "+s.toString());
+            buffer.clear();
+            n = sc.read(buffer);
         } catch (IOException e) {
-            Console.output(activeProtocol.getName()+"","disconnect IOException: "+e.getMessage());
+            n = -1;
+        }
+        if (n < 0) { // the other side closed, or the socket broke
+            dropNow(c);
+            return;
+        }
+        if (n == 0)
+            return;
+        byte[] data = new byte[n];
+        buffer.flip();
+        buffer.get(data);
+        c.touch();
+        try {
+            activeProtocol.receive(c, data);
+        } catch (Exception e) {
+            Console.output(activeProtocol.getName(), "Error handling data from " + c.toShortString() + ": " + e);
+            e.printStackTrace();
+            dropNow(c);
+        }
+    }
+
+    // -------------------------------------------------------------- writing
+
+    /**
+     * Queue bytes for a connection and write as much as the socket takes right
+     * now. The rest goes out from the server thread as the socket drains.
+     */
+    public void send(ServerConnection c, byte[] data) {
+        if (c == null || data == null || data.length == 0 || c.isClosed())
+            return;
+        boolean overflow;
+        synchronized (c.writeLock()) {
+            c.queue(ByteBuffer.wrap(data));
+            overflow = c.queuedBytes() > MAX_QUEUED_BYTES;
+        }
+        if (overflow) {
+            Console.output(activeProtocol.getName(), "Dropping " + c.toShortString() + ": it isn't reading what it is sent.");
+            dropNow(c);
+            return;
+        }
+        flush(c);
+    }
+
+    private void flush(ServerConnection c) {
+        if (c == null)
+            return;
+        boolean done;
+        try {
+            synchronized (c.writeLock()) {
+                done = c.writeQueued();
+            }
+        } catch (IOException e) {
+            dropNow(c);
+            return;
+        }
+        SelectionKey key = c.getKey();
+        if (key == null || !key.isValid())
+            return;
+        try {
+            if (done) {
+                if ((key.interestOps() & SelectionKey.OP_WRITE) != 0)
+                    key.interestOps(SelectionKey.OP_READ);
+                if (c.isClosing())
+                    dropNow(c);
+            } else if ((key.interestOps() & SelectionKey.OP_WRITE) == 0) {
+                key.interestOps(SelectionKey.OP_READ | SelectionKey.OP_WRITE);
+                selector.wakeup();
+            }
+        } catch (CancelledKeyException e) { /* dropped meanwhile */ }
+    }
+
+    /** Send text (UTF-8) straight to a socket. Kept for code written against JBend 1.x. */
+    public void messageToClient(Socket s, String mes) {
+        if (mes != null)
+            messageToClient(s, mes.getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** Send bytes straight to a socket. Kept for code written against JBend 1.x. */
+    public void messageToClient(Socket s, byte[] mes) {
+        send(getConnection(s), mes);
+    }
+
+    /** Send raw text to a connection, bypassing the protocol's framing. */
+    public void messageToClient(ServerConnection c, String msg) {
+        if (msg != null)
+            send(c, msg.getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** Send a message through this server's protocol, so a WebSocket server frames it, and so on. */
+    public void sendMessage(ServerConnection c, String s) {
+        activeProtocol.sendMessage(c, s);
+    }
+
+    /** Send a message to every open connection through the protocol. */
+    public void broadcast(String s) {
+        for (ServerConnection c : getConnections())
+            activeProtocol.sendMessage(c, s);
+    }
+
+    // ------------------------------------------------------------- dropping
+
+    /**
+     * Close a connection once everything queued for it has been written. This
+     * is what "send the response, then disconnect" needs.
+     */
+    public void dropConnection(ServerConnection c) {
+        if (c == null || c.isClosed())
+            return;
+        boolean pending;
+        synchronized (c.writeLock()) {
+            pending = c.queuedBytes() > 0;
+            if (pending)
+                c.setClosing();
+        }
+        if (pending)
+            flush(c);
+        else
+            dropNow(c);
+    }
+
+    /** Close a connection immediately, discarding anything not yet written. */
+    public void dropNow(ServerConnection c) {
+        if (c == null)
+            return;
+        synchronized (tableLock) {
+            if (c.isClosed())
+                return;
+            c.markClosed();
+            int id = c.getConnectionID();
+            if (id >= 0 && id < connections.length && connections[id] == c) {
+                connections[id] = null;
+                numConnections--;
+                recycledIDs.addLast(id);
+            }
+        }
+        SelectionKey key = c.getKey();
+        if (key != null)
+            key.cancel();
+        try {
+            c.getChannel().close();
+        } catch (IOException e) { /* already gone */ }
+        debug(1, "Connection " + c.getConnectionID() + " closed");
+        try {
+            activeProtocol.onDisconnect(c);
         } catch (Exception e) {
             e.printStackTrace();
         }
     }
 
-    /* dropConnection(c):
-        unregister this connection and disconnect its socket
-        also do user-related stuff when it exists
-     */
-    public void dropConnection(ServerConnection c) {
-        int id = c.getConnectionID();
-        disconnect(c.getSocket());
-        if (id<0||id>=connections.length)
-            return;
-        if (connections[id]!=null) {
-            connections[id] = null;
-            numConnections--;
-        }
-        recycledIDs.addLast(id); //reuse their connection id so we dont run out of space
-    }
-
-    public ServerConnection getConnectionFromID(int id) {
-        for (ServerConnection c: connections) {
-            if (c==null)
-                continue;
-            if (c.getConnectionID() == id)
-                return c;
-        }
-        return null;
-    }
-
     public int kickConnection(int id) {
-        ServerConnection c = getConnectionFromID(id);
-        return kickConnection(c);
+        return kickConnection(getConnectionFromID(id));
     }
 
     public int kickConnection(ServerConnection c) {
-        if (c!=null) {
-            Console.output(activeProtocol.getName()+"","attempting to kick connectionID="+c.getConnectionID()+" from "+this.getAPI().getName());
-            dropConnection(c);
-            return 1;
-        } else {
-            System.out.println("error kicking connectionID; not found in this server");
+        if (c == null)
             return 0;
+        Console.output(activeProtocol.getName(), "Kicking " + c.toShortString());
+        dropNow(c);
+        return 1;
+    }
+
+    public void dropAllConnections() {
+        for (ServerConnection c : getConnections())
+            dropNow(c);
+    }
+
+    // -------------------------------------------------------------- lookups
+
+    public ServerConnection getConnectionFromID(int id) {
+        synchronized (tableLock) {
+            if (id < 0 || id >= connections.length)
+                return null;
+            return connections[id];
         }
     }
 
-    /* getConnection(s):
-        returns the connection object associated with a socket.
-        based on port socket is connected to
-     */
-    private ServerConnection getConnection(Socket s) {
-        for (ServerConnection c: connections) {
-            if (c==null)
-                continue;
-            if (c.getPort() == s.getPort())
-                return c;
+    /** A snapshot of the open connections. Safe to iterate from any thread. */
+    public List<ServerConnection> getConnections() {
+        List<ServerConnection> out = new ArrayList<>();
+        synchronized (tableLock) {
+            for (ServerConnection c : connections)
+                if (c != null)
+                    out.add(c);
         }
+        return out;
+    }
 
+    private ServerConnection getConnection(Socket s) {
+        if (s == null)
+            return null;
+        synchronized (tableLock) {
+            for (ServerConnection c : connections)
+                if (c != null && c.getSocket() == s)
+                    return c;
+        }
         return null;
     }
 
-    private static final int DEFAULT_PING_TTR = 5000;
-    private static final int DEFAULT_PING_GAP_TIME = 30000;
+    public int numConnections() {
+        return numConnections;
+    }
+
+    public long totalAccepted() {
+        return totalAccepted;
+    }
+
+    /** Milliseconds since the port was opened, or 0 if it isn't open. */
+    public long uptimeMillis() {
+        return started ? System.currentTimeMillis() - startedAt : 0;
+    }
+
+    public boolean isRunning() {
+        return running;
+    }
+
+    // -------------------------------------------- application-level ping/pong
 
     private void ping(ServerConnection c) {
-        sendMessage(c,"pingfromserver");
+        sendMessage(c, "pingfromserver");
         c.setPing(true);
-        c.setTTR(System.currentTimeMillis()+DEFAULT_PING_TTR);
+        c.setTTR(System.currentTimeMillis() + DEFAULT_PING_TTR);
         c.setPong("iamalive");
         c.setNextPing(0);
     }
 
+    /** A client answered a ping. The wrong answer gets it kicked. */
     public void pong(ServerConnection c, String reply) {
+        if (!c.getPing())
+            return;
         if (reply.equals(c.getPong())) {
             c.setPing(false);
             c.setTTR(0);
             c.setPong("");
             c.setNextPing(System.currentTimeMillis() + DEFAULT_PING_GAP_TIME);
         } else {
-            Console.output(activeProtocol.getName()+"","incorrect pong response ("+reply+") kicking "+c);
+            Console.output(activeProtocol.getName(), "Wrong pong (" + reply + ") from " + c.toShortString());
             kickConnection(c);
-        }
-    }
-
-    private void pingCheck(ServerConnection c) {
-        if (c==null || c.getNextPing()==0 || c.getPing())
-            return;
-        if (System.currentTimeMillis() >= c.getNextPing()) {
-            ping(c);
         }
     }
 
     public void pongCheck(ServerConnection c) {
-        if (c==null || c.getTTR()==0 || !c.getPing())
+        if (c == null || c.getTTR() == 0 || !c.getPing())
             return;
         if (System.currentTimeMillis() >= c.getTTR()) {
-            Console.output(activeProtocol.getName()+"","Connection did not pong in time, kicking "+c);
+            Console.output(activeProtocol.getName(), "No pong in time from " + c.toShortString());
             kickConnection(c);
         }
     }
 
+    /** Ping every connection now (console command {@code ping}). Those that don't answer within 5 seconds are kicked. */
+    public void pingpongCheck() {
+        for (ServerConnection c : getConnections())
+            ping(c);
+    }
 
-    private static final long TIME_BETWEEN_PING_PONG_CHECKS = 22000;
+    // --------------------------------------------------------- housekeeping
 
     private void tick() {
         long now = System.currentTimeMillis();
-        if (now>=TIME_BETWEEN_PING_PONG_CHECKS+lastTickTime) {
-            for (ServerConnection c: connections) {
-             //   pingCheck(c);
-              //  pongCheck(c);
-            }
-            lastTickTime=System.currentTimeMillis();
-        }
-    }
-
-    public void pingpongCheck() {
-        for (ServerConnection c: connections) {
-            if (c!=null)
-                ping(c);
-           // pingCheck(c);
-           // pongCheck(c);
-        }
-    }
-
-    public void dropAllConnections() {
-        for (ServerConnection c: connections)
-            kickConnection(c);
-    }
-
-    public void printConnectionsInfo(String[] rBuf) {
-        int count[]=new int[300];
-        int manCount=0;
-        int nullCount=0;
-
-        rBuf[0]+="<br>"+this.getAPI().getName()+" connections:<br>";
-        for (ServerConnection c: connections) {
-            if (c==null) {
-                nullCount++;
+        if (now - lastTickTime < 1000)
+            return;
+        lastTickTime = now;
+        for (ServerConnection c : getConnections()) {
+            if (c.isClosing() && now - c.closingSince() > 15000) { // never drained
+                dropNow(c);
                 continue;
             }
-            rBuf[0]+=c.toString()+"<br>";
-            System.out.println(c.toString());
-            count[c.getState()]++;
-            manCount++;
+            pongCheck(c);
+            if (!c.isClosed())
+                activeProtocol.onTick(c, now);
         }
-        rBuf[0]+="total connections: "+manCount+"<br><br>";
-        System.out.println("Connection Statistics:");
-        System.out.println("\tConnections awaiting registration: "+count[100]);
-        System.out.println("\tConnections awaiting handshake: "+count[101]);
-        System.out.println("\tConnections active: "+count[102]);
-        System.out.println("\tTotal connections (counted manually): "+manCount);
-        System.out.println("\tTotal null connections: "+nullCount);
-        System.out.println("\tTotal connections (stored in server): "+numConnections);
-
     }
 
-    public int getPort() {
-        return port;
+    // ----------------------------------------------------------------- misc
+
+    public void debug(int l, String m) {
+        if (DEBUG_LEVEL >= l)
+            Console.output(activeProtocol.getName(), m);
     }
 
-    public void sendMessage(ServerConnection c, String s) {
-        activeProtocol.sendMessage(c,s);
+    public static void debug_global(int l, String m) {
+        if (DEBUG_LEVEL >= l)
+            Console.output("Server", m);
     }
 
-    public ByteBuffer getBuffer() {return buffer; }
-    public DatabaseManager getDatabaseManager() {return databaseManager; }
-    public Protocol getAPI() {return activeProtocol;}
-
-    public WebPackets getWebPacketHandler() {return webPacketHandler;}
-
-    public void setWebPacketHandler(WebPackets wp) {
-        webPacketHandler = wp;
+    /** Console command {@code connections}: list this server's connections. */
+    public void printConnectionsInfo(String[] rBuf) {
+        List<ServerConnection> list = getConnections();
+        rBuf[0] += "<br>" + activeProtocol.getName() + " :" + port + " connections:<br>";
+        Console.output(activeProtocol.getName(), "port " + port + ": " + list.size() + " open, " + totalAccepted + " accepted since start");
+        for (ServerConnection c : list) {
+            rBuf[0] += c.toString() + "<br>";
+            Console.output(activeProtocol.getName(), "  " + c.toString());
+        }
+        rBuf[0] += "total connections: " + list.size() + "<br><br>";
     }
 
-    public static final int HTTP_PORT = 80;
-    public static final int RESTFUL_PORT = 8080;
-    public static final int MAX_SIM_CONNECTS = 10; //max number of connections to listen for at once
-    public static final int MAX_CONNECTIONS = 100; //max number of connected clients at one time
-
+    public int getPort() { return port; }
+    /** The protocol this server speaks. */
+    public Protocol getAPI() { return activeProtocol; }
+    public DatabaseManager getDatabaseManager() { return Main.launcher.databaseManager(); }
 }

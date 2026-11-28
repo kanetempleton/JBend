@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Deployment - JBend documentation</title>
+<link rel="stylesheet" href="docs.css">
+</head>
+<body>
+<noscript><p style="padding:8px 14px"><a href="index.html">JBend documentation: all pages</a></p></noscript>
+<main>
+<h1>Deployment</h1>
+<p class="kind">Running JBend on a server</p>
+<h2>Build on the server</h2>
+<pre>sudo apt install default-jdk-headless git        # Debian or Ubuntu; any JDK 11+
+git clone https://github.com/kanetempleton/JBend
+cd JBend &amp;&amp; ./init.sh</pre>
+<p>Edit <code>universe/config/application.conf</code>, then <code>./run.sh</code> to try it in the foreground.</p>
+
+<h2>Keep secrets out of the config</h2>
+<p>Put the database address in the environment and refer to it:</p>
+<pre>dataserver:
+source env:DB_DSN</pre>
+<p>With systemd, an environment file readable only by root holds the value:</p>
+<pre># /etc/myapp.env
+DB_DSN=shop_user:s3cret@tcp(localhost:3306)/shop</pre>
+
+<h2>Run it as a service</h2>
+<pre># /etc/systemd/system/myapp.service
+[Unit]
+Description=My JBend application
+After=network.target mariadb.service
+
+[Service]
+User=myuser
+WorkingDirectory=/home/myuser/JBend
+EnvironmentFile=/etc/myapp.env
+ExecStart=/home/myuser/JBend/run.sh
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target</pre>
+<pre>sudo systemctl daemon-reload
+sudo systemctl enable --now myapp
+journalctl -u myapp -f          # the log</pre>
+<p>JBend does not need root. Use ports above 1024 and let a reverse proxy own 80 and 443.</p>
+
+<h2>Behind a reverse proxy</h2>
+<p>JBend speaks plain HTTP and WebSocket. For a public site, bind it to this machine only and put a proxy in front for TLS:</p>
+<pre>webserver:
+listen 8080
+bind 127.0.0.1
+upgrade /ws 8081
+
+websocket:
+listen 8081
+bind 127.0.0.1
+handler com.example.Chat</pre>
+<p>With nginx:</p>
+<pre>location / {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Upgrade $http_upgrade;       # lets WebSockets through
+    proxy_set_header Connection "upgrade";
+    proxy_read_timeout 1h;
+}</pre>
+<p>What JBend does with the headers a proxy adds, <b>only when the connection comes from this machine</b>:</p>
+<div class="tablewrap"><table>
+<tr><th>Header</th><th>Effect</th></tr>
+<tr><td><code>X-Forwarded-For</code></td><td>Becomes the visitor's address for logging, login lockouts and <code>c.getClientIP()</code>.</td></tr>
+<tr><td><code>X-Forwarded-Proto: https</code></td><td>Session cookies are marked <code>Secure</code>.</td></tr>
+<tr><td><code>X-Forwarded-Host</code></td><td>Used for the same-site check on login and registration.</td></tr>
+</table></div>
+<p>A proxy may serve the application under a path, such as <code>example.com/app/</code>, if it strips the prefix before forwarding.
+Write links in your pages as relative URLs (<code>api/login</code>, not <code>/api/login</code>) and they work at any prefix. That is how the
+<a href="../demo/">live demo</a> sits under <code>/JBend/demo/</code> on a site served by a different program.</p>
+
+<h2>Checklist</h2>
+<ul>
+<li><code>bind 127.0.0.1</code> on every block that the proxy, not the public, should reach.</li>
+<li><code>origin your-domain.com</code> on WebSocket blocks that rely on the session cookie.</li>
+<li>A database user that can touch only this application's database.</li>
+<li>A <code>caretaker</code> block, so the log shows the server is alive.</li>
+<li><code>curl http://127.0.0.1:8080/api/status</code> from the server to confirm it is up.</li>
+</ul>
+
+<h2>Updating</h2>
+<pre>cd JBend &amp;&amp; git pull &amp;&amp; ./build.sh &amp;&amp; sudo systemctl restart myapp</pre>
+<p>Sessions survive the restart. WebSocket clients are disconnected and should reconnect.</p>
+
+<h2>The API reference</h2>
+<p><code>./build.sh docs</code> runs <code>javadoc</code> over the source and writes the class reference to <code>docs/api/</code>, next to these pages.</p>
+</main>
+<script src="docs.js"></script>
+</body>
+</html>

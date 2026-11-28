@@ -84,23 +84,28 @@ public class CRUDObject {
     }
 
     //Read:
+
+    /** Called by the handler when this object's row has been read into its fields. */
     public void LOAD() {
-        System.out.println("Loaded data to object "+id+"");
-        loaded=true;
-        load(); //call custom load method lol....... no way
+        loaded = true;
+        Function f = loadFn;
+        loadFn = null;
+        if (f != null)
+            f.apply(this);
+        onLoad();
     }
 
+    /** Read this object's row from the database, then call {@code f} with the object. */
     public void LOAD(Function f) {
-        System.out.println("Loaded data to object "+id+"");
-        loaded=true;
-        loadFn=f;
-        load(); //call custom load method lol....... no way
+        loadFn = f;
+        load();
     }
 
-    // SELECT FROM table (load existing entry)
-    // override this lmao
+    /** Override to react when the object has been loaded. */
+    public void onLoad() { }
+
+    /** Read this object's row from the database (asynchronously; see {@link #onLoad()}). */
     public void load() {
-        //System.out.println("X.LOAD()!");
         handler.read(this);
     }
 

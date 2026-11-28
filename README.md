@@ -1,132 +1,166 @@
 # JBend
 
-**Java Backend Framework built from scratch**
+A Java backend written from the socket up. No Spring, no Netty, no servlet container: JBend has its own
+non-blocking socket server, its own HTTP and WebSocket implementations, a database layer with callback
+queries, accounts and sessions, an operator console, and a small config language that ties them together.
 
-JBend is a lightweight, from-scratch network application framework written entirely in Java. It provides non-blocking TCP servers with native support for raw TCP, HTTP, and WebSocket protocols, plus integrated MySQL database management and a custom ORM layer.
+I wrote it between 2020 and 2022 to find out what a framework does for you by building one, and used it for a
+multiplayer game and a repair shop's ticketing system. Version 2.0 is the release that starts entirely from a
+config file and is fit to leave running on the internet.
 
-Live example: [https://kanetempleton.com](https://kanetempleton.com)
+- **Documentation:** https://kanetempleton.com/JBend/docs/
+- **Live demo:** https://kanetempleton.com/JBend/demo/ (one JBend process serving two multiplayer games)
+- **Project page:** https://kanetempleton.com/jbend
 
----
+## An application is a config file
 
-## Overview
-
-Unlike frameworks that sit on top of Netty, Undertow, or Spring, JBend implements the core networking stack itself using Java NIO (`ServerSocketChannel` + `Selector`). Protocol handlers for HTTP and WebSocket are written on top of the raw TCP layer, giving full control over connection lifecycle, framing, and concurrency.
-
-The framework is designed to run multiple protocol servers in parallel (TCP + HTTP + WebSocket) that share a single asynchronous MySQL connection manager.
-
-### Core Capabilities
-
-| Feature | Description |
-|---------|-------------|
-| **Non-blocking TCP Server** | Java NIO selector-based server with connection pooling and recycled IDs |
-| **HTTP Server** | Full request handling (GET/POST/PUT/PATCH/DELETE), cookie support, static file serving, config-driven routing |
-| **WebSocket Server** | Complete protocol implementation (handshake, frame encode/decode per RFC 6455, ping/pong) |
-| **MySQL Integration** | Threaded database manager with query queue, connection locking, and startup schema checks |
-| **Custom ORM** | Auto-mapping of Java objects to database tables with schema repair capabilities |
-| **Security** | IP banning, login handling, basic cryptography, injection-aware query patterns |
-| **Configuration** | External config files for database credentials, routes, and application settings |
-| **Multi-threaded Launcher** | Coordinated startup of servers, database manager, console, and application logic |
-
----
-
-## Architecture
+`com.Main` is two lines. What runs is decided by `config/application.conf`:
 
 ```
-Launcher
- ├── Console (interactive)
- ├── DatabaseManager (async query queue + JDBC)
- ├── TCP Server
- ├── HTTP Server
- └── WebSocket Server
+app-id:shop
+
+dataserver:
+source env:DB_DSN
+
+login:
+sessions 7d
+
+webserver:
+listen 8080
+home res/front
+handler com.shop.Site
+upgrade /ws 8081
+
+websocket:
+listen 8081
+bind 127.0.0.1
+handler com.shop.LiveUpdates
+
+app:
+class com.shop.NightlyReport
 ```
 
-All servers share the same `DatabaseManager` instance. The launcher starts components in stages and manages thread lifecycle.
+Each block becomes a thread. They start in order, each waiting for the one before to be ready, so the web
+server never takes a request before the database is connected. A line JBend does not understand stops the
+startup with its line number. Full reference:
+[Configuration](https://kanetempleton.com/JBend/docs/configuration.html).
 
-Key packages:
+## Quick start
 
-- `com.server` – Core non-blocking server and connection management
-- `com.server.protocol` – Protocol handlers (TCP, HTTP, WebSocket)
-- `com.server.web` – HTTP utilities, cookies, page routing
-- `com.db` – Database manager, query queue, locking
-- `com.db.crud` – Custom ORM / CRUD object system
-- `com.server.login` – Authentication and ban handling
-- `com.util.crypt` – Cryptography helpers
+Needs a JDK, version 11 or newer. Nothing else.
 
----
-
-## Getting Started
-
-### Prerequisites
-
-- Java 8+
-- MySQL 5.7+ (or compatible)
-- Basic familiarity with running Java applications from the command line
-
-### Configuration
-
-Edit `universe/env.cfg`:
-
-```
-db_addr:=localhost=;
-db_name:=jbend=;
-db_user:=root=;
-db_pass:=your_password=;
-ws_addr:=ws://127.0.0.1:42069/ws=;
+```sh
+git clone https://github.com/kanetempleton/JBend
+cd JBend
+./init.sh      # creates universe/config/application.conf and builds
+./run.sh       # http://localhost:8080
 ```
 
-Edit `universe/routes.cfg` to define HTTP routes:
+Type `status` into the terminal to see what is running, `help` for the other commands.
+
+## Writing code for it
+
+Application code extends JBend's protocols and is named in the config with `handler`.
+
+A page with logic:
+
+```java
+public class Site extends HTTP {
+    public Site(String home, int port) { super(home, port); }
+
+    @Override
+    public Response handle(ServerConnection c, Request req) {
+        if (req.path.equals("/hello"))
+            return Response.text("Hello, " + req.param("name", "world") + "!");
+        return null;                       // not mine: fall through to routes and static files
+    }
+}
+```
+
+A WebSocket endpoint:
+
+```java
+public class Chat extends WebSocket {
+    public Chat(int port) { super(port); }
+
+    @Override
+    public void processCustomMessage(ServerConnection c, String message) {
+        getServer().broadcast((c.getUser() != null ? c.getUser() : "guest") + ": " + message);
+    }
+}
+```
+
+A database query. It is queued, runs on the database thread, and `done()` is called with the result, so
+nothing blocks while MySQL works:
+
+```java
+new ServerQuery(c, "SELECT x, y FROM players WHERE username = ?", name) {
+    public void done() {
+        if (responseSize() == 0) { c.sendMessage("no such player"); return; }
+        c.sendMessage("pos:" + value("x") + "," + value("y"));
+    }
+};
+```
+
+## What is in it
+
+| Piece | Notes |
+|---|---|
+| Server core | One thread and one NIO selector per port. Per-connection read buffers and write queues, so partial reads, large responses and slow clients are handled once, for every protocol. |
+| HTTP | HTTP/1.1 with keep-alive. Static files confined to their directory, routes, mounts, page variables, cookies, a `handle` hook with `Request`/`Response`, deferred responses for database-backed pages. |
+| WebSocket | RFC 6455 by hand: handshake, masking, fragmentation, frames of any size, ping/pong, close, origin checks. |
+| TCP | Line-based out of the box, or your own framing by extending `Protocol`. |
+| Bridge | WebSocket in, TCP out. Puts a plain TCP server in a browser without changing it. |
+| Proxy | Routes connections to local ports by `Host` header. |
+| Database | MySQL/MariaDB. One thread, one queue, prepared statements, automatic reconnect. |
+| Accounts | Registration, login, sessions, lockout, bans. PBKDF2 password hashes; session tokens stored hashed. A JSON API at `/api/login` and friends. |
+| CRUD | Experimental object-to-table mapping with automatic schema updates. |
+| Console | Operator commands in the terminal (`status`, `connections`, `kick`, `ban`, `mysql ...`) and your own. |
+| Config | A lexer, parser and interpreter for `application.conf`, with values from environment variables. |
+
+About 8,500 lines of Java, comments included. The only dependency is the MySQL JDBC driver, which is included.
+
+## Repository layout
 
 ```
-/login -> /pages/login/login.html
-/login.js -> /pages/login/login.js
+build.sh, run.sh, init.sh     build, run, first-time setup
+universe/config/              application.conf.example, routes.cfg, version.conf
+universe/res/front/           the default web root
+universe/src/com/             the source
+demo/                         the live demo: config, pages, build script, systemd unit
+docs/                         the documentation site (./build.sh docs adds the API reference)
 ```
 
-### Build & Run
+## The live demo
 
-Make sure to first run the initialization script before running the project:
-```bash
-# From the repository root
-./init.sh
+`demo/` is the application behind https://kanetempleton.com/JBend/demo/. Its
+[config file](demo/config/application.conf) starts, in one process:
+
+- a web server for the demo page, both game clients and these docs;
+- [JBGame](https://github.com/kanetempleton/JBGame) (2021), a multiplayer tile world: a WebSocket handler and a game loop;
+- my [2018 game server](https://github.com/kanetempleton/TCPServer), which speaks a packet format of its own over TCP,
+  running as a thread, with a WebSocket bridge in front so the
+  [browser port of its client](https://github.com/kanetempleton/client) can reach it.
+
+To run it yourself, clone the four repositories side by side and:
+
+```sh
+cd JBend/demo
+./build.sh
+DB_DSN='user:password@tcp(localhost:3306)/database' ./run.sh     # http://localhost:8090
 ```
 
-```bash
-# From the repository root
-./build.sh          # or use the provided makejar / init scripts
-./run.sh
-```
+## Built on JBend
 
-The launcher will start the configured servers and database manager. An interactive console is available for runtime commands.
+- **JBGame**: https://github.com/kanetempleton/JBGame
+- **rz-main**: the repair-ticket system I built at RZ Tech & Web. https://github.com/kanetempleton/rz-main
 
----
+## Version history
 
-## Key Design Decisions
+- **2.0** (2026): startup from configuration; rebuilt network core, HTTP, WebSocket, database and login layers.
+  [What changed and why](https://kanetempleton.com/JBend/docs/upgrading.html).
+- **1.4** (2022): configuration language begun.
+- **1.3**: proxy server. **1.2**: CRUD and schema checking. **1.1**: usable as a jar by other projects.
+- **1.0** (2020): TCP, HTTP and WebSocket servers, database, login.
 
-- **From-scratch networking**: No Netty / Jetty / Undertow. Everything is built on Java NIO for maximum control and educational value.
-- **Protocol layering**: HTTP and WebSocket are implemented as protocol handlers over the same non-blocking TCP server core.
-- **Shared database layer**: All protocol servers talk to one asynchronous `DatabaseManager` with a query queue and locking to avoid concurrent access issues.
-- **Custom ORM**: Objects can embed CRUD behavior. The system can inspect class structure and repair/create corresponding database tables.
-- **Config-driven**: Routes, database credentials, and application settings live outside the code.
-
----
-
-## Project Status & Notes
-
-This project was developed iteratively as a learning and production experiment. It powers a live personal site and was used as the backend for multiplayer experiments.
-
-It is **not** intended as a drop-in replacement for Spring Boot or production-grade frameworks. Its value is in demonstrating low-level systems programming, protocol implementation, concurrency, and database integration in pure Java.
-
-Known limitations:
-- Some older code paths contain incomplete features or debug comments
-- Documentation was historically minimal (this README aims to fix that)
-- Not hardened for high-scale production traffic without additional work
-
----
-
-## License
-
-This project is provided as-is for educational and portfolio purposes.
-
----
-
-**Author:** Kane Templeton  
-GitHub: [kanetempleton/JBend](https://github.com/kanetempleton/JBend)
+The 2020 development notes are still served by the default web root, under `/dev`.

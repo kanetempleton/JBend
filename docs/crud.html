@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CRUD objects - JBend documentation</title>
+<link rel="stylesheet" href="docs.css">
+</head>
+<body>
+<noscript><p style="padding:8px 14px"><a href="index.html">JBend documentation: all pages</a></p></noscript>
+<main>
+<h1>CRUD objects</h1>
+<p class="kind">com.db.crud.CRUDHandler, com.db.crud.CRUDObject (experimental)</p>
+<div class="note"><b>Experimental.</b> This is the part of JBend I was still designing when I stopped in 2022. Creating tables, storing and
+loading objects work and are shown below. It builds its SQL as text, so only ever give it ids that your own code generated, never
+text typed by a user. For anything user-facing, use <a href="database.html">ServerQuery</a> with parameters.</div>
+
+<p>The idea: describe a record as a Java class, and let a handler keep a table in step with it. The handler reads the class's fields
+by reflection, creates the table if it is missing, adds columns when you add fields, and turns <code>store()</code>, <code>load()</code>,
+<code>save()</code> and <code>delete()</code> into queries.</p>
+
+<h2>A record and its handler</h2>
+<pre>public class Note extends CRUDObject {
+    private String title, body;
+
+    public Note(CRUDHandler h, String id, String title, String body) {
+        super(h, id);
+        this.title = title;
+        this.body = body;
+    }
+    public String title() { return title; }
+}</pre>
+<pre>public class Notes extends CRUDHandler&lt;Note&gt; {
+
+    public Notes() {
+        super("notes", "id");                              // table name, key column
+        assignClass(Note.class);
+        setSaveFields(new String[]{"title", "body"});     // the fields that become columns
+    }
+
+    @Override
+    public void start() {                                  // called once the table is ready
+        Note n = new Note(this, "n1", "Shopping", "milk, eggs");
+        n.store();                                         // INSERT
+
+        final Note again = new Note(this, "n1", "", "");
+        again.LOAD(x -&gt; {                                  // SELECT, then this runs
+            Console.output("Notes", again.title());
+            return null;
+        });
+    }
+}</pre>
+<pre>dataserver:
+source env:DB_DSN
+
+app:
+class com.example.Notes</pre>
+<p>A handler is a thread in the start sequence like any other: it checks its table when its turn comes and calls <code>start()</code> when the table is ready.</p>
+
+<h2>What the handler does at startup</h2>
+<div class="tablewrap"><table>
+<tr><th>Table state</th><th>Action</th></tr>
+<tr><td>Missing</td><td>Created: an <code>id</code> column (<code>VARCHAR(63)</code>, primary key) and one <code>VARCHAR(128)</code> column per saved field.</td></tr>
+<tr><td>Fewer columns than fields</td><td>The missing columns are added.</td></tr>
+<tr><td>More columns than fields</td><td>The extra columns are dropped. Remove a field and its data goes with it.</td></tr>
+<tr><td>A column of a different type</td><td>Reported in the log, never changed automatically.</td></tr>
+</table></div>
+<p><code>setTypeForField("body", "TEXT")</code> in the handler's constructor gives a field a column type other than the default.</p>
+
+<h2>Object methods</h2>
+<div class="tablewrap"><table>
+<tr><th>Method</th><th>Does</th></tr>
+<tr><td><code>store()</code></td><td>Inserts the object as a new row.</td></tr>
+<tr><td><code>load()</code></td><td>Reads the row with this object's id into its fields, then calls <code>onLoad()</code>, which you can override.</td></tr>
+<tr><td><code>LOAD(function)</code></td><td>The same, calling the function with the object when it has loaded.</td></tr>
+<tr><td><code>save()</code></td><td>Updates the row from the object's fields.</td></tr>
+<tr><td><code>delete()</code></td><td>Deletes the row.</td></tr>
+</table></div>
+<p>Set <code>CRUDHandler.DEBUG_CRUD = true</code> to log every step and every statement.</p>
+</main>
+<script src="docs.js"></script>
+</body>
+</html>

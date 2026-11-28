@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Getting started - JBend documentation</title>
+<link rel="stylesheet" href="docs.css">
+</head>
+<body>
+<noscript><p style="padding:8px 14px"><a href="index.html">JBend documentation: all pages</a></p></noscript>
+<main>
+<h1>Getting started</h1>
+<p class="kind">Guide</p>
+<h2>Build and run</h2>
+<pre>git clone https://github.com/kanetempleton/JBend
+cd JBend
+./init.sh        # creates universe/config/application.conf and builds
+./run.sh</pre>
+<p>Open <a href="http://localhost:8080">http://localhost:8080</a>. You should see "JBend is running", and the terminal shows:</p>
+<pre>JBend 2.0.0
+[Launcher] Loaded config/application.conf for application 'my-app' 1.0.0
+[HTTP] Listening on 0.0.0.0:8080
+[Launcher] Started 2 threads: HTTP:8080, Console
+[Launcher] Type 'help' for console commands.</pre>
+<p>Type <code>status</code> and press Enter to see what is running. <code>stop</code> shuts it down.</p>
+<p><code>./build.sh</code> compiles <code>universe/src</code> into <code>universe/out</code> and packages <code>JBend.jar</code>.
+<code>./run.sh</code> runs <code>com.Main</code> from inside <code>universe/</code>, so every path in the config is relative to that directory.</p>
+
+<h2>Serve your own pages</h2>
+<p>Put files in <code>universe/res/front</code>. <code>res/front/about.html</code> is served at <code>/about.html</code>, and a directory
+serves its <code>index.html</code>. For a nicer address, add a route to the <code>webserver</code> block:</p>
+<pre>webserver:
+listen 8080
+home res/front
+route /about /about.html</pre>
+
+<h2>Add code: a page with logic</h2>
+<p>Application code lives in classes that extend JBend's protocols. Create
+<code>universe/src/com/example/Site.java</code>:</p>
+<pre>package com.example;
+
+import com.server.entity.ServerConnection;
+import com.server.protocol.HTTP;
+import com.server.web.Request;
+import com.server.web.Response;
+
+public class Site extends HTTP {
+
+    public Site(String home, int port) {
+        super(home, port);
+    }
+
+    @Override
+    public Response handle(ServerConnection c, Request req) {
+        if (req.path.equals("/hello"))
+            return Response.text("Hello, " + req.param("name", "world") + "!");
+        return null;   // not ours: JBend carries on with routes and files
+    }
+}</pre>
+<p>Name it in the config and rebuild:</p>
+<pre>webserver:
+listen 8080
+home res/front
+handler com.example.Site</pre>
+<pre>./build.sh &amp;&amp; ./run.sh
+curl 'http://localhost:8080/hello?name=Kane'      # Hello, Kane!</pre>
+
+<h2>Add a database and accounts</h2>
+<p>Create a database and a user for it in MySQL or MariaDB, then add two blocks <em>above</em> the web server
+(blocks start in file order, and the web server should not accept requests before the database is up):</p>
+<pre>dataserver:
+source localhost my_database
+credentials my_user my_password
+
+login:
+sessions 7d</pre>
+<p>On the next start JBend creates its account tables and the web server gains
+<code>/api/register</code>, <code>/api/login</code>, <code>/api/logout</code> and <code>/api/me</code>. See
+<a href="accounts.html">Accounts and sessions</a>. To run queries of your own, see <a href="database.html">Database and queries</a>.</p>
+
+<h2>Add a WebSocket</h2>
+<pre>package com.example;
+
+import com.server.entity.ServerConnection;
+import com.server.protocol.WebSocket;
+
+public class Chat extends WebSocket {
+    public Chat(int port) { super(port); }
+
+    @Override
+    public void processCustomMessage(ServerConnection c, String message) {
+        getServer().broadcast((c.getUser() != null ? c.getUser() : "guest") + ": " + message);
+    }
+}</pre>
+<pre>webserver:
+listen 8080
+home res/front
+upgrade /ws 8081          # pages connect to ws://this-host:8080/ws
+
+websocket:
+listen 8081
+bind 127.0.0.1
+handler com.example.Chat</pre>
+<pre>// in a page
+var ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
+ws.onmessage = function (e) { console.log(e.data); };
+ws.onopen = function () { ws.send('hello'); };</pre>
+
+<h2>Using JBend as a library</h2>
+<p>An application can live in its own repository and compile against <code>JBend.jar</code>, with its own
+<code>config/</code> directory. <a href="https://github.com/kanetempleton/JBGame">JBGame</a> does exactly that: its build
+script is two lines of <code>javac</code>, and its run script puts its classes, <code>JBend.jar</code> and the MySQL driver
+on the classpath and starts <code>com.Main</code>.</p>
+<pre>javac --release 11 -d out -cp ../JBend/JBend.jar $(find src -name '*.java')
+java -cp out:../JBend/JBend.jar:../JBend/universe/res/lib/mysql-connector-java-8.0.19/mysql-connector-java-8.0.19.jar com.Main</pre>
+<p><code>com.Main</code> takes one optional argument, the path of a config file, if you want something other than
+<code>config/application.conf</code>.</p>
+</main>
+<script src="docs.js"></script>
+</body>
+</html>

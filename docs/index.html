@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JBend - JBend documentation</title>
+<link rel="stylesheet" href="docs.css">
+</head>
+<body>
+<noscript><p style="padding:8px 14px"><a href="index.html">JBend documentation: all pages</a></p></noscript>
+<main>
+<h1>JBend</h1>
+<p class="kind">A Java backend written from the socket up</p>
+<p>JBend is a small server framework in plain Java, with no framework or server library underneath it.
+It has its own non-blocking socket server, HTTP and WebSocket implementations, a database layer with
+callback queries, accounts and sessions, an operator console, and a config language that ties the pieces
+together. One file, <code>config/application.conf</code>, describes an application: which servers start,
+on which ports, with which of your classes handling them.</p>
+<p>I wrote it between 2020 and 2022 to understand what frameworks do for you by doing it myself, and used it
+for a multiplayer game and a repair shop's ticket system. Version 2.0 (2026) is the release that reads
+its whole startup from configuration and is safe to leave running on the internet.
+The <a href="../demo/">live demo</a> is one JBend process serving two multiplayer games.</p>
+
+<h2>A complete application</h2>
+<pre>app-id:hello
+
+webserver:
+listen 8080
+home res/front</pre>
+<p>That is a working web server. <code>./run.sh</code> starts it. Everything else is added the same way,
+a block at a time:</p>
+<pre>dataserver:
+source localhost shop
+credentials shop_user s3cret
+
+login:
+sessions 7d
+
+websocket:
+listen 8081
+handler com.shop.LiveUpdates
+
+app:
+class com.shop.NightlyReport</pre>
+
+<h2>What is in the box</h2>
+<div class="tablewrap"><table>
+<tr><th>Piece</th><th>What it does</th><th>Read</th></tr>
+<tr><td>Launcher</td><td>Reads the config, builds one thread per block and starts them in order, each waiting for the one before to be ready.</td><td><a href="architecture.html">How it fits together</a></td></tr>
+<tr><td>Config language</td><td>Blocks and settings, comments, quoted values, values from environment variables. Errors are reported with line numbers before anything starts.</td><td><a href="configuration.html">Configuration reference</a></td></tr>
+<tr><td>Server</td><td>One thread and one selector per port. Partial reads, queued writes and slow clients are handled for every protocol.</td><td><a href="architecture.html#server">The server core</a></td></tr>
+<tr><td>HTTP</td><td>HTTP/1.1 with keep-alive, static files, routes, mounts, page variables, cookies, a handler hook and deferred responses.</td><td><a href="http.html">Web server</a></td></tr>
+<tr><td>WebSocket</td><td>RFC 6455: handshake, masking, fragmentation, ping/pong, origin checks. Text and binary.</td><td><a href="websocket.html">WebSocket server</a></td></tr>
+<tr><td>TCP</td><td>Line-based TCP, or your own framing. A WebSocket-to-TCP bridge and a host-routed proxy are built on the same core.</td><td><a href="tcp.html">TCP, bridge and proxy</a></td></tr>
+<tr><td>Database</td><td>One database thread with a queue. Queries are objects whose <code>done()</code> runs when the result is in. Prepared statements, automatic reconnect.</td><td><a href="database.html">Database and queries</a></td></tr>
+<tr><td>Accounts</td><td>Registration, login, sessions, lockout and bans, with PBKDF2 password hashes. Exposed as a small JSON API.</td><td><a href="accounts.html">Accounts and sessions</a></td></tr>
+<tr><td>CRUD</td><td>Experimental object mapping: a class's fields become a table's columns.</td><td><a href="crud.html">CRUD objects</a></td></tr>
+<tr><td>Console</td><td>Operator commands typed into the terminal, and your own commands alongside them.</td><td><a href="console.html">Console and caretaker</a></td></tr>
+</table></div>
+
+<h2>Requirements</h2>
+<ul>
+<li>Java 11 or newer (a JDK, to compile).</li>
+<li>MySQL or MariaDB, only if the application uses a <code>dataserver</code> block. The MySQL JDBC driver is included.</li>
+<li>Nothing else. There are no other dependencies and no build tool beyond <code>javac</code>.</li>
+</ul>
+
+<h2>Where things are</h2>
+<pre>JBend/
+  build.sh, run.sh, init.sh     build, run, first-time setup
+  universe/
+    config/                     application.conf, routes.cfg, version.conf
+    res/front/                  the default web root
+    res/lib/                    the MySQL driver
+    src/com/                    the source
+  demo/                         the live demo application
+  docs/                         these pages</pre>
+</main>
+<script src="docs.js"></script>
+</body>
+</html>

@@ -1,0 +1,27 @@
+# systemd unit for the JBend live demo.
+#
+#   sudo cp jbend-demo.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now jbend-demo
+#   journalctl -u jbend-demo -f
+#
+# Adjust User and the paths if the repositories are not in /home/admin/jbend.
+# EnvironmentFile must define DB_DSN, in the form user:password@tcp(host:3306)/database.
+
+[Unit]
+Description=JBend live demo (JBGame and the 2018 game server)
+After=network.target mariadb.service mysql.service
+
+[Service]
+User=admin
+WorkingDirectory=/home/admin/jbend/JBend/demo
+EnvironmentFile=/etc/kanesite.env
+ExecStart=/home/admin/jbend/JBend/demo/run.sh
+Restart=on-failure
+RestartSec=5
+# The demo needs nothing beyond its own directory and a database connection.
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

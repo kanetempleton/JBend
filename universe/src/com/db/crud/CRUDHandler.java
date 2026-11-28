@@ -20,6 +20,7 @@ import java.util.*;
 
 public class CRUDHandler<X extends CRUDObject> extends DatabaseUtility implements Runnable {
 
+    /** Set true to log every step the handler takes. */
     public static boolean DEBUG_CRUD = false;
 
     public static final String PRIMARY_KEY_STANDARD_TYPE = "VARCHAR(63)";
@@ -73,14 +74,14 @@ public class CRUDHandler<X extends CRUDObject> extends DatabaseUtility implement
     }
 
     public void initTable() {
-        System.out.println(tag()+"Initializing table...");
+        debug(tag()+"Initializing table...");
         checkTableExistence();
     }
 
     //TODO: get table structure
 
     private void checkTableExistence() {
-      //  System.out.println("Checking table existence for "+getTable()+"...");
+      //  debug("Checking table existence for "+getTable()+"...");
 
         ServerQuery q = new TableExistsQuery(this) {
             public void finish() {
@@ -95,7 +96,7 @@ public class CRUDHandler<X extends CRUDObject> extends DatabaseUtility implement
                         }
                     };
                 } else {
-                    System.out.println(tag()+"the return value was null.");
+                    debug(tag()+"the return value was null.");
                 }
             }
         };
@@ -106,7 +107,7 @@ public class CRUDHandler<X extends CRUDObject> extends DatabaseUtility implement
                     String query = "CREATE TABLE "+table+"("+primaryKey+" VARCHAR(64) PRIMARY KEY,";
                     new ServerQuery(this.util(),"CREATE TABLE "+table+"("+primaryKey+" VARCHAR(64) PRIMARY KEY, title TEXT, customerName TEXT, customerPhone TEXT, customerEmail TEXT, info TEXT, status TEXT, dueDate TEXT)") {
                         public void done() {
-                            System.out.println("Successfully initialized database table: tickets");
+                            debug("Successfully initialized database table: tickets");
                         }
                     };
                 } else { //table does exist so check its structure
@@ -118,7 +119,7 @@ public class CRUDHandler<X extends CRUDObject> extends DatabaseUtility implement
 
     //
     private void checkTableStructure() {
-        //System.out.println("Checking table structure for "+getTable()+"...");
+        //debug("Checking table structure for "+getTable()+"...");
 
         new ColumnInfoQuery(this,"both") {
             public void finish() {
@@ -130,15 +131,15 @@ public class CRUDHandler<X extends CRUDObject> extends DatabaseUtility implement
                 }
                 String[] colNames = b.split(";:;");
                 String[] colTypes = c.split(";:;");
-                //System.out.println("the resulting structure is:\n"+structure_string(colNames,colTypes,true));
+                //debug("the resulting structure is:\n"+structure_string(colNames,colTypes,true));
                 String classStructure = computeTableStructure();
-                System.out.println("CLASS STRUCTURE: "+classStructure);
+                debug("CLASS STRUCTURE: "+classStructure);
                 String[] class_names = extractNamesFromStructure(classStructure);
                 String[] class_types = extractTypesFromStructure(classStructure);
                 String dbStructure = structure_string(colNames,colTypes,true);
                 int[][] compare = compare_structures(classStructure,dbStructure);
                 if (structures_match(compare)) {
-                    System.out.println(tag()+"database structure matches! ALL GOOD!!");
+                    debug(tag()+"database structure matches! ALL GOOD!!");
                     finishInitPhase();
                 } else {
                     if (!structures_sameSize(compare)) { //added or deleted fields, main work here
@@ -154,7 +155,7 @@ public class CRUDHandler<X extends CRUDObject> extends DatabaseUtility implement
                             for (int i=0; i<xfields.length; i++) {
                                 queries[i] = xfields[i]+" "+getSQLTypeForField(xfields[i].toString());
                             }
-                            System.out.println(tag()+" the differing fields are: "+Tools.string(xfields));
+                            debug(tag()+" the differing fields are: "+Tools.string(xfields));
                             new AddColumnQuery(this.getUtil(),queries,"'"+DEFAULT_NULL_VALUE+"'") {
                                 public void done() {
                                     finishInitPhase();
@@ -168,7 +169,7 @@ public class CRUDHandler<X extends CRUDObject> extends DatabaseUtility implement
                             //drop extra fields from table
                             //Table.structure.drop(col \ F);
                             String[] dropCols = Tools.string_array(Tools.subtract(class_names,colNames));
-                            System.out.println(tag()+" the differing fields are: "+Tools.string(Tools.subtract(class_names,colNames)));
+                            debug(tag()+" the differing fields are: "+Tools.string(Tools.subtract(class_names,colNames)));
 
                             new DropColumnQuery(this.getUtil(),dropCols) {
                               public void done() {
@@ -189,13 +190,9 @@ public class CRUDHandler<X extends CRUDObject> extends DatabaseUtility implement
                             //compare[2][i] = type mismatch at column i
                             for (int i=0; i<compare[2].length; i++) {
                                 int index = compare[2][i];
-                                System.out.println("[Field="+colNames[index]+"] DB: "+colTypes[index]+" vs CLASS: "+class_types[index]+"");
-                                System.out.print("Update database? Y/N: ");
-                                Scanner s = new Scanner(System.in);
-                                String resp = s.nextLine();
-                                if (resp.contains("Y") || resp.contains("y")) {
-                                    new AlterColumnTypeQuery(this.getUtil(),colNames[index],class_types[index]);
-                                }
+                                debug("[Field="+colNames[index]+"] DB: "+colTypes[index]+" vs CLASS: "+class_types[index]+"");
+                                // Changing a column type can lose data, so it is reported, never done automatically.
+                                debug(tag()+" Not altering the column. Change it by hand if the class is right.");
                             }
                             finishInitPhase();
                         }
@@ -206,11 +203,11 @@ public class CRUDHandler<X extends CRUDObject> extends DatabaseUtility implement
     }
 
     public void start() {
-        System.out.println("CRUD HANDLER RUNNING!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!");
+        debug("CRUD HANDLER RUNNING!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!");
     }
 
     private void finishInitPhase() {
-        Console.output(tag()+" Table initialization complete!");
+        debug(tag()+" Table initialization complete!");
         Main.launcher.nextStage();
         ready = true;
         start();
@@ -218,7 +215,7 @@ public class CRUDHandler<X extends CRUDObject> extends DatabaseUtility implement
 
     //delete the table lmaooooooo
     public void drop() {
-        System.out.println(tag()+"DELETING TABLE!!!!!!!!!!!!!");
+        debug(tag()+"DELETING TABLE!!!!!!!!!!!!!");
         new DeleteTableQuery(this);
     }
 
@@ -229,7 +226,7 @@ public class CRUDHandler<X extends CRUDObject> extends DatabaseUtility implement
     }
 
     public void run() {
-        Console.output("starting CRUD handler for "+getTable());
+        debug("starting CRUD handler for "+getTable());
         go();
     }
 
@@ -274,16 +271,16 @@ public class CRUDHandler<X extends CRUDObject> extends DatabaseUtility implement
         String[] types = Tools.string_array(Arrays.stream(names).map(this::getSQLTypeForField).toArray());
 
 
-        System.out.println("fields = "+Tools.comma_string(names));
-        System.out.println("types = "+Tools.comma_string(types));
-        System.out.println("values = "+Tools.comma_string(vals));
+        debug("fields = "+Tools.comma_string(names));
+        debug("types = "+Tools.comma_string(types));
+        debug("values = "+Tools.comma_string(vals));
 
 
 
 
-        System.out.println("x.fields = "+Tools.string(x.fieldNames()));
-        System.out.println("x.types = "+Tools.string(x.fieldTypes()));
-        System.out.println("x.values = "+Tools.string(x.fieldValues()));
+        debug("x.fields = "+Tools.string(x.fieldNames()));
+        debug("x.types = "+Tools.string(x.fieldTypes()));
+        debug("x.values = "+Tools.string(x.fieldValues()));
 
 
         new InsertEntryQuery(this,x.fieldNames(),x.fieldTypes(),Tools.string_array(x.fieldValues()));
@@ -294,8 +291,8 @@ public class CRUDHandler<X extends CRUDObject> extends DatabaseUtility implement
     //TODO: fix threading issue
     //TODO: handle nonexistent queries
     public void read(CRUDObject O) {
-        Console.output("Reading into X...");
-        new SelectQuery(this,"id","'"+O.getID()+"'") {
+        debug("Reading into X...");
+        new SelectQuery(this,"id","'"+InsertEntryQuery.escape(O.getID())+"'") {
             public void done() {
                 for (String f: this.response_getFields()) {
                     if (this.responseSize() == 0) {
@@ -316,7 +313,7 @@ public class CRUDHandler<X extends CRUDObject> extends DatabaseUtility implement
     }
 
     public void load(String id, CRUDObject O) {
-        new SelectQuery(this,"id","'"+id+"'") {
+        new SelectQuery(this,"id","'"+InsertEntryQuery.escape(id)+"'") {
             public void done() {
                 for (String f: this.response_getFields()) {
                     if (this.responseSize() == 0) {
@@ -336,54 +333,40 @@ public class CRUDHandler<X extends CRUDObject> extends DatabaseUtility implement
         };
     }
 
+    /**
+     * Not usable: the handler cannot construct an X by itself. Create the
+     * object and call {@link #load(String, CRUDObject)} instead.
+     */
     public X load(String id) {
-        X x = null;
-        new SelectQuery(this,"id","'"+id+"'") {
-            public void done() {
-                if (this.responseSize() == 0) {
-                    System.out.println("LOADING ERROR. No object with the id "+id+" was found.");
-                    return;
-                }
-                for (String f: this.response_getFields()) {
-                    // X.setFieldValue(f,this.responseParamValue(0,f));
-                    if (!f.equals("id"))
-                        Misc.setField(classtype,x,f,this.responseParamValue(0,f));
-                    else
-                        x.setID(this.responseParamValue(0,f));
-                }
-                x.LOAD();
-
-            }
-
-        };
-        return x;
+        Console.output(tag() + "load(id) is not supported; create the object and call load(id, object).");
+        return null;
     }
 
 
     //this is prob what we should doo
     public void update(CRUDObject X) {
-        Console.output("updating object "+X.getID()+"");
+        debug("updating object "+X.getID()+"");
         new UpdateQuery(this,X.fieldNames(),Tools.string_array(X.fieldValues()),Tools.A("id"),Tools.A(X.getID())) {
             public void done() {
-                Console.output("the update was a success.");
+                debug("the update was a success.");
             }
         };
     }
 
     public void delete(CRUDObject X) {
-        Console.output("deleting record of object "+X.getID()+"...");
+        debug("deleting record of object "+X.getID()+"...");
         new DeleteQuery(this,Tools.A("id"),Tools.A(X.getID())) {
             public void done() {
-                Console.output("the deletion was a success.");
+                debug("the deletion was a success.");
             }
         };
     }
 
     public void delete(String id) {
-        Console.output("deleting record of object "+id+"...");
+        debug("deleting record of object "+id+"...");
         new DeleteQuery(this,Tools.A("id"),Tools.A(id)) {
             public void done() {
-                Console.output("the deletion was a success.");
+                debug("the deletion was a success.");
             }
         };
     }
@@ -454,7 +437,7 @@ public class CRUDHandler<X extends CRUDObject> extends DatabaseUtility implement
     //out[1] = indices of name mismatches
     //out[2] = indices of type mismatches
     public int[][] compare_structures(String a, String b) {
-      //  System.out.println("comparing structures...");
+      //  debug("comparing structures...");
         debug("class structure: "+a);
         debug("DB structure: "+b);
         int[][] out = new int[][]{{0},{-1},{-1}};
@@ -517,7 +500,7 @@ public class CRUDHandler<X extends CRUDObject> extends DatabaseUtility implement
         int[][] out2 = new int[][]{{0},nmz,tpz};
        // out[1] = nmz;
        // out[2] = tpz;
-       // System.out.println("comparison structure:\n"+Tools.string(out2));
+       // debug("comparison structure:\n"+Tools.string(out2));
         return out2;
     }
     private boolean structures_sameSize(int[][] compare) {
@@ -540,7 +523,7 @@ public class CRUDHandler<X extends CRUDObject> extends DatabaseUtility implement
         return (structures_sameSize(compare) && structures_namesMatch(compare) && structures_typesMatch(compare));
     }
     public String computeTableStructure() {
-       // System.out.println("computing table structure!!!");
+       // debug("computing table structure!!!");
         if (classtype==null) {
             System.out.println(tag()+"class type has not been assigned for this handler.");
             System.out.println(tag()+"Please assign class when you initialize CRUDHandler<X> object by using: handlerObject.assignClass(X.class);");
@@ -562,7 +545,7 @@ public class CRUDHandler<X extends CRUDObject> extends DatabaseUtility implement
     }
 
     public String computeTableDeclaration() {
-        // System.out.println("computing table structure!!!");
+        // debug("computing table structure!!!");
         if (classtype==null) {
             System.out.println(tag()+"class type has not been assigned for this handler.");
             return "null";
@@ -585,7 +568,7 @@ public class CRUDHandler<X extends CRUDObject> extends DatabaseUtility implement
     public String getSQLTypeForField(String field) {
         if (typeMap.containsKey(field))
             return typeMap.get(field);
-        System.out.println("assigned standard type to field "+field);
+        debug("assigned standard type to field "+field);
         return STANDARD_SQL_FIELD_TYPE;
     }
 
@@ -593,7 +576,7 @@ public class CRUDHandler<X extends CRUDObject> extends DatabaseUtility implement
 
     public void assignClass(Class<X> t) {
         classtype = t;
-        Console.output("assigned class type : "+classtype.getName());
+        debug("assigned class type : "+classtype.getName());
     }
    // public static String
 
@@ -607,11 +590,11 @@ public class CRUDHandler<X extends CRUDObject> extends DatabaseUtility implement
 
         if (typeMap.containsKey(field)) {
             typeMap.replace(field, type);
-            System.out.println("Replaced type to "+type+" for field "+field);
+            debug("Replaced type to "+type+" for field "+field);
         }
         else {
             typeMap.put(field, type);
-            System.out.println("Set type to "+type+" for field "+field);
+            debug("Set type to "+type+" for field "+field);
         }
     }
 
@@ -643,7 +626,7 @@ public class CRUDHandler<X extends CRUDObject> extends DatabaseUtility implement
 
     private void debug(String x) {
         if (DEBUG_CRUD)
-            Console.output("[DEBUG] "+x);
+            Console.output("CRUD", x);
     }
 
     public boolean ready(){return ready;}

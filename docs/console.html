@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Console and caretaker - JBend documentation</title>
+<link rel="stylesheet" href="docs.css">
+</head>
+<body>
+<noscript><p style="padding:8px 14px"><a href="index.html">JBend documentation: all pages</a></p></noscript>
+<main>
+<h1>Console and caretaker</h1>
+<p class="kind">com.console.Console, com.util.CareTaker</p>
+<h2>The console</h2>
+<p>While JBend runs in a terminal you can type commands into it. <code>help</code> lists them.</p>
+<div class="tablewrap"><table>
+<tr><th>Command</th><th>Does</th></tr>
+<tr><td><code>status</code></td><td>Application and JBend versions, uptime, every server with its state and connection counts, the database, live sessions.</td></tr>
+<tr><td><code>threads</code></td><td>The launcher's threads, in start order.</td></tr>
+<tr><td><code>connections [port|name]</code></td><td>Lists open connections: id, address, user, how long connected, bytes in and out. Without an argument, every server.</td></tr>
+<tr><td><code>kick &lt;port|name&gt; &lt;id|all&gt;</code></td><td>Closes one connection, or all of a server's. <code>kick 8081 3</code>, <code>kick websocket all</code>.</td></tr>
+<tr><td><code>ping [port|name]</code></td><td>Sends <code>pingfromserver</code> to TCP and WebSocket clients and drops those that do not answer <code>pong::iamalive</code> within 5 seconds. Only for clients written to answer it.</td></tr>
+<tr><td><code>ban user|ip &lt;value&gt;</code>, <code>unban ...</code>, <code>bans</code></td><td>Manage bans. See <a href="accounts.html">Accounts</a>.</td></tr>
+<tr><td><code>mysql info | reconnect | &lt;sql&gt;</code></td><td>Database details, reconnect, or run a statement and print its rows.</td></tr>
+<tr><td><code>routes</code></td><td>The web server's routes.</td></tr>
+<tr><td><code>debug &lt;0|1|2&gt;</code></td><td>Change the logging level while running.</td></tr>
+<tr><td><code>stop</code></td><td>Closes every connection and exits.</td></tr>
+</table></div>
+<p>Server names are the protocol names shown by <code>status</code>: <code>http</code>, <code>websocket</code>, <code>tcp</code>, <code>bridge</code>, <code>proxy</code>.</p>
+
+<h2>Commands of your own</h2>
+<pre>Console.register("players", "", "List the players online", args -&gt; {
+    for (Player p : game.players())
+        Console.output("Game", p.getName());
+});
+
+Console.register("announce", "&lt;text&gt;", "Send a message to everyone", args -&gt; {
+    String text = String.join(" ", java.util.Arrays.copyOfRange(args, 1, args.length));
+    Main.launcher.getWebsocketServer().broadcast("notice:" + text);
+});</pre>
+<p>The arguments are the command name, the usage text shown by <code>help</code>, a description, and the code. <code>args[0]</code> is the command name.
+Commands run on the console thread. <code>Console.processCommand("status")</code> runs a command from code.</p>
+
+<h2>Logging</h2>
+<pre>Console.output("Game", "Round started");      // prints: [Game] Round started</pre>
+<p>Everything JBend logs goes to standard output in this form, so under systemd it lands in the journal and under
+<code>nohup</code> or a redirect it lands in the file.</p>
+
+<h2>Without a terminal</h2>
+<p>Started by systemd, or with input redirected from <code>/dev/null</code>, there is nothing to read and the console thread simply ends;
+the servers keep running. <code>console:</code> with a line <code>off</code> in the config skips it entirely.</p>
+
+<h2>The caretaker</h2>
+<pre>caretaker:
+interval 30m</pre>
+<p>A background thread for servers that stay up for weeks. Each interval it runs a trivial query, which keeps the database connection
+from idling out and reopens it if it already has, and logs one line:</p>
+<pre>[CareTaker] up 3d 4h 12m 9s, 14 connections, 212 MB heap, 48210 queries (0 failed)</pre>
+
+<h2>/api/status</h2>
+<p>The same information as <code>status</code>, as JSON over HTTP, for a status page or a monitor. Add values of your own:</p>
+<pre>Main.launcher.putStatus("playersOnline", () -&gt; String.valueOf(game.playerCount()));</pre>
+<pre>{"app":"jbend-demo","appVersion":"1.0.0","jbend":"2.0.0","java":"21.0.5","uptimeSeconds":86407,
+ "servers":[{"protocol":"HTTP","port":8090,"running":true,"connections":2,"accepted":5310}, ...],
+ "database":{"connected":true,"queries":48210,"failed":0},"sessions":12,"playersOnline":"3"}</pre>
+</main>
+<script src="docs.js"></script>
+</body>
+</html>

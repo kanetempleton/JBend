@@ -1,17 +1,8 @@
 package com.func;
 
+/** The start of a block, for example {@code webserver:}. */
 public class Def extends ConfFunction {
-
-
-    public Def(String defname) {
-        super("Def", new String[]{defname});
-    }
-
-    public void execute() {
-        System.out.println("starting definition for "+args(0));
-    }
-
-    public String toString() {
-        return "Def("+args(0)+") {";
+    public Def(String name, String[] args, int line) {
+        super(name, args, line);
     }
 }

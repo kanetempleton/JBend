@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WebSocket server - JBend documentation</title>
+<link rel="stylesheet" href="docs.css">
+</head>
+<body>
+<noscript><p style="padding:8px 14px"><a href="index.html">JBend documentation: all pages</a></p></noscript>
+<main>
+<h1>WebSocket server</h1>
+<p class="kind">com.server.protocol.WebSocket</p>
+<p>The <code>websocket</code> block starts a WebSocket server implemented from RFC 6455 in <code>com.server.protocol.WebSocket</code>:
+the upgrade handshake, masked and fragmented frames of any length, text and binary messages, ping/pong and the closing handshake.</p>
+
+<h2>A handler</h2>
+<pre>public class Lobby extends WebSocket {
+
+    public Lobby(int port) { super(port); }
+
+    @Override
+    public void onOpen(ServerConnection c) {
+        c.sendMessage("welcome " + (c.getUser() != null ? c.getUser() : "guest"));
+    }
+
+    @Override
+    public void processCustomMessage(ServerConnection c, String message) {
+        if (message.startsWith("say "))
+            getServer().broadcast(c.getConnectionID() + ": " + message.substring(4));
+    }
+
+    @Override
+    public void onClose(ServerConnection c) {
+        getServer().broadcast(c.getConnectionID() + " left");
+    }
+}</pre>
+<pre>websocket:
+listen 8081
+handler com.example.Lobby
+origin example.com</pre>
+
+<h2>Hooks</h2>
+<div class="tablewrap"><table>
+<tr><th>Override</th><th>Called when</th></tr>
+<tr><td><code>onOpen(c)</code></td><td>The handshake has completed.</td></tr>
+<tr><td><code>processCustomMessage(c, text)</code></td><td>A text message arrived. Without an override the server echoes it.</td></tr>
+<tr><td><code>processBinaryMessage(c, bytes)</code></td><td>A binary message arrived.</td></tr>
+<tr><td><code>onClose(c)</code></td><td>The connection ended, for any reason. Called exactly once.</td></tr>
+</table></div>
+
+<h2>Sending</h2>
+<div class="tablewrap"><table>
+<tr><th>Call</th><th>Sends</th></tr>
+<tr><td><code>c.sendMessage(text)</code></td><td>A text message to one client.</td></tr>
+<tr><td><code>sendBytes(c, bytes)</code></td><td>A binary message.</td></tr>
+<tr><td><code>getServer().broadcast(text)</code></td><td>A text message to every client of this server.</td></tr>
+<tr><td><code>getServer().getConnections()</code></td><td>The open connections, to pick recipients yourself.</td></tr>
+<tr><td><code>close(c, 1000)</code></td><td>A close frame with a status code, then disconnects.</td></tr>
+</table></div>
+<p>All of these are safe from any thread, so a game loop or a database callback can send without ceremony.</p>
+
+<h2>Per-connection state</h2>
+<pre>c.set("room", "lobby");
+String room = c.getString("room");</pre>
+<p>Remove what you stored in <code>onClose</code> if anything else holds a reference to it.</p>
+
+<h2>Who is connected</h2>
+<p>The handshake is an HTTP request, so it carries cookies. If the browser has a JBend session cookie
+(the user logged in through <code>/api/login</code> on the same site) the connection already knows its account:
+<code>c.getUser()</code>. To check a username and password sent over the socket instead, use
+<code>LoginHandler.verify</code>; see <a href="accounts.html#verify">Accounts</a>.</p>
+
+<h2>Origins</h2>
+<p>Any web page can open a WebSocket to any server, and the browser will send your site's cookies with it.
+<code>origin example.com</code> refuses handshakes from pages on other sites. Set it on any socket that trusts the session cookie.
+Clients that are not browsers send no Origin header and are let through; use a login message for those.</p>
+
+<h2>Keeping connections alive</h2>
+<p>The server pings each client every 25 seconds (<code>ping</code>), which stops proxies from closing a quiet connection.
+Browsers answer pings by themselves. <code>idle 10m</code> closes clients that have sent no message for that long; pongs do not count.
+A client that connects and never completes the handshake is dropped after 10 seconds.</p>
+
+<h2>Limits</h2>
+<ul>
+<li>Messages up to 1 MB after reassembly. Larger ones close the connection with status 1009.</li>
+<li>Frames from clients must be masked, as the standard requires. Unmasked frames close the connection with 1002.</li>
+<li>Compression extensions are not negotiated.</li>
+<li><code>wss://</code> comes from the reverse proxy in front; see <a href="deployment.html">Deployment</a>.</li>
+</ul>
+
+<h2>An example message format</h2>
+<p>WebSocket gives you messages; what is in them is up to you. JBGame uses short text commands, which are easy to read in the browser's network tab:</p>
+<pre>client: game::14::join:kane&amp;pw      server: welcome:3:kane
+client: game::9::key:right          server: updatepos:111,815,0
+client: game::10::chat:hello        server: chat:kane:hello</pre>
+</main>
+<script src="docs.js"></script>
+</body>
+</html>

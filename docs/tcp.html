@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TCP, bridge and proxy - JBend documentation</title>
+<link rel="stylesheet" href="docs.css">
+</head>
+<body>
+<noscript><p style="padding:8px 14px"><a href="index.html">JBend documentation: all pages</a></p></noscript>
+<main>
+<h1>TCP, bridge and proxy</h1>
+<p class="kind">com.server.protocol.TCP, Protocol, WebSocketBridge, TCPProxy</p>
+<h2>Line-based TCP</h2>
+<p>The <code>tcp</code> block starts a plain TCP server. Each line a client sends is one message; each message the server
+sends has a newline added. Without a handler it echoes, which is useful for checking a port:</p>
+<pre>tcp:
+listen 9000</pre>
+<pre>$ nc localhost 9000
+hello
+hello</pre>
+<p>Give it behaviour by extending <code>TCP</code>:</p>
+<pre>public class Chat extends TCP {
+    public Chat(int port) { super(port); }
+
+    @Override
+    public void processMessage(ServerConnection c, String line) {
+        if (line.equals("quit")) { c.sendMessage("bye"); c.disconnect(); return; }
+        getServer().broadcast(c.getConnectionID() + ": " + line);
+    }
+}</pre>
+<pre>tcp:
+listen 9000
+handler com.example.Chat
+greeting "let me in"</pre>
+<p><code>greeting</code> makes every client send that exact line first. It is not security, but it turns away port scanners and
+stray HTTP requests cheaply. Lines longer than 64 KB close the connection.</p>
+
+<h2>Your own protocol</h2>
+<p>For anything that is not lines (a binary format, or packets with their own delimiters) extend <code>Protocol</code> and
+implement <code>receive</code>. The rule to remember is that TCP is a stream: one <code>receive</code> call may bring part of a packet,
+exactly one, or several. Collect bytes in the connection's inbound buffer and take whole packets from the front.</p>
+<pre>/** Packets are a 2-byte length followed by that many bytes. */
+public class Framed extends Protocol {
+
+    public Framed(int port) { super("Framed", Protocol.TCP, port); }
+
+    @Override
+    public void receive(ServerConnection c, byte[] data) {
+        c.inbound().write(data, 0, data.length);
+        byte[] all = c.inbound().toByteArray();
+        int pos = 0;
+        while (all.length - pos &gt;= 2) {
+            int len = ((all[pos] &amp; 0xFF) &lt;&lt; 8) | (all[pos + 1] &amp; 0xFF);
+            if (all.length - pos - 2 &lt; len)
+                break;                                   // the rest hasn't arrived yet
+            byte[] packet = java.util.Arrays.copyOfRange(all, pos + 2, pos + 2 + len);
+            pos += 2 + len;
+            handle(c, packet);
+        }
+        consume(c, all, pos);                            // keep what is left for next time
+    }
+
+    private void handle(ServerConnection c, byte[] packet) { /* ... */ }
+
+    @Override
+    public void processMessage(ServerConnection c, String data) { }
+}</pre>
+<p>Other hooks every protocol has: <code>onConnect(c)</code>, <code>onDisconnect(c)</code>, <code>onTick(c, now)</code> (about once a second
+per connection, for timeouts) and <code>onServerStart()</code>.</p>
+
+<h2 id="bridge">The WebSocket bridge</h2>
+<p>Browsers cannot open TCP sockets. A <code>bridge</code> block is a WebSocket server that opens a TCP connection to another server
+for each browser that connects, and relays bytes both ways. The TCP server needs no changes.</p>
+<pre>bridge:
+listen 8092
+bind 127.0.0.1
+target 127.0.0.1 10018</pre>
+<p>This is how the live demo puts a 2018 Java game server, which only speaks TCP, in a browser. The page's script does the same
+packet framing the desktop client does, because the bridge passes the stream through untouched: a message from the TCP side may
+arrive split in two or joined to the next.</p>
+<p>Data from the TCP side reaches the browser as binary messages (an <code>ArrayBuffer</code>); <code>mode text</code> sends text messages
+instead, for protocols that are plain ASCII.</p>
+
+<h2 id="proxy">The proxy</h2>
+<p>A <code>proxy</code> block listens on one port and forwards each connection to a local backend chosen by the <code>Host</code> header,
+so several applications can share port 80:</p>
+<pre>proxy:
+listen 80
+map example.com 8080
+map game.example.com 8081
+default 8080</pre>
+<p>It reads the first request's headers to find the host and then relays bytes in both directions untouched, so WebSocket upgrades
+pass through. It does not terminate TLS and does not add forwarding headers; for a public site a dedicated reverse proxy in front
+is the better tool. Ports below 1024 need root or <code>setcap</code> on Linux.</p>
+</main>
+<script src="docs.js"></script>
+</body>
+</html>

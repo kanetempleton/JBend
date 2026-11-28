@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Database and queries - JBend documentation</title>
+<link rel="stylesheet" href="docs.css">
+</head>
+<body>
+<noscript><p style="padding:8px 14px"><a href="index.html">JBend documentation: all pages</a></p></noscript>
+<main>
+<h1>Database and queries</h1>
+<p class="kind">com.db.DatabaseManager, com.db.ServerQuery</p>
+<p>A <code>dataserver</code> block gives the application one connection to MySQL or MariaDB and one thread that owns it.
+Every query goes into that thread's queue and runs in order. Nothing else ever waits on the database: you describe what
+should happen when the result arrives, and carry on.</p>
+
+<h2>Connecting</h2>
+<pre>dataserver:
+source env:DB_DSN</pre>
+<pre>export DB_DSN='shop_user:s3cret@tcp(localhost:3306)/shop'      # or mysql://shop_user:s3cret@localhost:3306/shop</pre>
+<p>or, with the password in the file:</p>
+<pre>dataserver:
+source localhost shop
+credentials shop_user s3cret</pre>
+<p>If the database cannot be reached at startup JBend says so and starts anyway; queries fail until it is back, and the
+connection is retried as queries arrive. A connection that has gone stale (a MySQL restart, an idle timeout) is noticed and reopened
+without restarting JBend.</p>
+
+<h2>ServerQuery</h2>
+<p>A query is an object. Creating it queues the SQL; when it has run, its <code>done()</code> method is called with the result.</p>
+<pre>new ServerQuery(c, "SELECT x, y FROM players WHERE username = ?", name) {
+    public void done() {
+        if (failed()) { c.sendMessage("error"); return; }
+        if (responseSize() == 0) { c.sendMessage("no such player"); return; }
+        c.sendMessage("pos:" + value("x") + "," + value("y"));
+    }
+};</pre>
+<p>Queries started inside <code>done()</code> run after it, so a sequence reads top to bottom:</p>
+<pre>new ServerQuery("SELECT COUNT(*) FROM players WHERE username = ?", name) {
+    public void done() {
+        if (count() &gt; 0) { c.sendMessage("taken"); return; }
+        new ServerQuery("INSERT INTO players (username, x, y) VALUES (?, ?, ?)", name, 110, 815) {
+            public void done() {
+                c.sendMessage(failed() ? "error" : "created");
+            }
+        };
+    }
+};</pre>
+<p>A query whose result you do not need is one line:</p>
+<pre>new ServerQuery("UPDATE players SET x = ?, y = ? WHERE username = ?", x, y, name);</pre>
+
+<div class="note"><b>Always use <code>?</code> parameters for values.</b> Never build SQL by joining strings that came from a client.
+Parameters are sent to the database separately from the statement, which is what makes SQL injection impossible.
+Table and column names cannot be parameters; keep those fixed in your code.</div>
+
+<h3>Constructors</h3>
+<div class="tablewrap"><table>
+<tr><th>Constructor</th><th>Use</th></tr>
+<tr><td><code>ServerQuery(sql, params...)</code></td><td>A query on its own.</td></tr>
+<tr><td><code>ServerQuery(connection, sql, params...)</code></td><td>A query made for a client; <code>fromConnection()</code> returns it.</td></tr>
+<tr><td><code>ServerQuery(utility, sql, params...)</code><br><code>ServerQuery(utility, connection, sql, params...)</code></td><td>The same, attached to a <code>DatabaseUtility</code>, whose <code>serverAction(query)</code> is called before <code>done()</code>.</td></tr>
+</table></div>
+
+<h3>Reading the result</h3>
+<div class="tablewrap"><table>
+<tr><th>Method</th><th>Returns</th></tr>
+<tr><td><code>failed()</code>, <code>error()</code></td><td>Whether the statement could not run, and why.</td></tr>
+<tr><td><code>responseSize()</code></td><td>Number of rows a SELECT returned.</td></tr>
+<tr><td><code>value(field)</code>, <code>value(row, field)</code></td><td>A column of the first row, or of a given row. NULL and "no such row" are Java null.</td></tr>
+<tr><td><code>count()</code></td><td>The first column of the first row as a number, for <code>SELECT COUNT(*)</code>.</td></tr>
+<tr><td><code>affectedRows()</code></td><td>Rows changed by an INSERT, UPDATE or DELETE.</td></tr>
+<tr><td><code>response_getFields()</code>, <code>response_getValues()</code></td><td>All column names; all rows as a <code>String[][]</code>.</td></tr>
+<tr><td><code>getResponse()</code>, <code>getResponse(i)</code>, <code>responseParamValue(i, field)</code></td><td>The JBend 1.x text formats, kept so old code runs unchanged.</td></tr>
+</table></div>
+<p>All values arrive as strings; convert with <code>Integer.parseInt</code> and friends.</p>
+
+<h2>Threads</h2>
+<p><code>done()</code> runs on the database thread, one callback at a time. Two consequences:</p>
+<ul>
+<li>Sending to connections from <code>done()</code> is fine: sends are thread-safe.</li>
+<li>State shared with another thread (a game world the game loop also touches) needs a lock, and slow work in <code>done()</code> delays every query behind it.</li>
+</ul>
+
+<h2>Answering an HTTP request from a query</h2>
+<p>See <a href="http.html#deferred">Answering after a database query</a>: return <code>Response.DEFERRED</code> from the handler and call <code>respond</code> in <code>done()</code>.</p>
+
+<h2>Creating tables</h2>
+<p>There is no migration tool. Create what you need when your code starts:</p>
+<pre>new ServerQuery("CREATE TABLE IF NOT EXISTS players (username VARCHAR(32) PRIMARY KEY, x INT NOT NULL, y INT NOT NULL)");</pre>
+<p>JBend's own tables are named with the <code>prefix</code> from the block (<code>jbend_</code> by default). Use
+<code>Main.launcher.databaseManager().table("name")</code> if you want your tables to follow the same prefix.</p>
+
+<h2>From the console</h2>
+<pre>mysql info                 connection details and state
+mysql reconnect            close and reopen the connection
+mysql SELECT COUNT(*) FROM players      run a statement and print the rows</pre>
+</main>
+<script src="docs.js"></script>
+</body>
+</html>

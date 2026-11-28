@@ -1,137 +1,108 @@
 package com.server.protocol;
 
-import com.Launcher;
-import com.Main;
-import com.console.Console;
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
+
 import com.server.Server;
 import com.server.entity.ServerConnection;
 
+/**
+ * What a {@link Server} speaks. The server moves bytes; a protocol decides
+ * where one message ends and the next begins, and what to do with each.
+ *
+ * <p>To make a server of your own, extend one of the protocols that ship with
+ * JBend ({@link TCP}, {@link HTTP}, {@link WebSocket}) and override its message
+ * hook, or extend this class and implement {@link #receive}. Name the class in
+ * a {@code handler} line of {@code application.conf} and the launcher builds
+ * it for you.</p>
+ */
 public abstract class Protocol {
 
-    // API-specific methods:
+    public static final int HTTP = 0;
+    public static final int TCP = 1;
+    public static final int WEBSOCKET = 2;
+    public static final int PROXY = 3;
 
+    private Server server;
+    private int port;
+    private String name;
+    private int index;
 
-    /* processMessage(c,data):
-        HANDLES LOGIC:
-        performs processing logic on the decoded plaintext from an incoming message.
-        most application functionality to be performed on top of the protocol in use
-        should be written inside of this method.
-        must be overridden in API subclass to provide implementation.
+    public Protocol() { }
+
+    public Protocol(String name, int index, int port) {
+        this.name = name;
+        this.index = index;
+        this.port = port;
+    }
+
+    // -------------------------------------------------------------- hooks
+
+    /**
+     * Bytes arrived for a connection. They may be part of a message, exactly
+     * one, or several: TCP is a stream. Implementations collect what they need
+     * in {@link ServerConnection#inbound()} and act on every complete message.
      */
+    public abstract void receive(ServerConnection c, byte[] data);
+
+    /** A complete text message, for protocols that are message based. */
     public abstract void processMessage(ServerConnection c, String data);
 
-    /* decodeMessage(c,data):
-        returns packet data converted into plaintext string, or null if data is in improper format.
-        each protocol may have its own way of encoding messages.
-        this method is defined per API to decode packets according to protocol.
-        if no decoding is necessary, do not override this method in API subclass
-     */
-    protected String decodeMessage(ServerConnection c, String data) {return data;}
+    /** Called once on the server thread, right before the port is opened. */
+    public void onServerStart() { }
 
-    /* encodeMessage(c,data):
-        encodes data into proper format to be sent to clients by the current protocol.
-        if no encoding is necessary, do not override this method in API subclass
-     */
-    public byte[] encodeMessage(ServerConnection c, String data) {return data.getBytes();}
+    /** A connection was accepted. */
+    public void onConnect(ServerConnection c) { }
 
+    /** A connection has closed, from either side. Runs exactly once per connection. */
+    public void onDisconnect(ServerConnection c) { }
 
+    /** Called about once a second per connection for timeouts and keep-alives. */
+    public void onTick(ServerConnection c, long now) { }
 
-    //API properties
-    public abstract int getPort();
-    public abstract int getID();
-    public abstract String getName();
+    // ------------------------------------------------------------- sending
 
-
-    //NON-ABSTRACT METHODS: generic to all APIs. server integration
-
-    /* processPacket(c,data):
-        method called by server on any API when receiving data thru TCP socket.
-        attempts to retrieve plaintext message in case packet is encoded,
-        then processes the plaintext message according to specific API
-     */
-    public void processPacket(ServerConnection c, String data) {
-        try {
-
-            if (Launcher.DEBUG_SERVER_LEVEL >= 2) {
-                Console.output("Received data: "+data);
-            }
-            String send = decodeMessage(c, data);
-            if (Launcher.DEBUG_SERVER_LEVEL >= 1) {
-                Console.output("Received message: [buffer size = "+ Server.MESSAGE_BUFFER_SIZE+"]\n"+send);
-            }
-
-            processMessage(c, send);
-            processCustomMessage(c,send);
-        } catch (Exception e) {
-            e.printStackTrace();
-        }
+    /** Send a message in this protocol's format. The default is the raw UTF-8 text. */
+    public void sendMessage(ServerConnection c, String s) {
+        if (s != null)
+            server.send(c, s.getBytes(StandardCharsets.UTF_8));
     }
 
-    public abstract void processCustomMessage(ServerConnection c, String data);
-
-    /* sendMessage(c,data,encode):
-        method called by server on any protocol to send data thru TCP socket.
-        if encode flag is set to true,
-            attempts to encode message according to specific API,
-            then sends encoded message across TCP connection.
-        else sends raw data.
-        if encode flag is ommitted, it will set to true by default
-     */
-    public void sendMessage(ServerConnection c, String data, boolean encode) {
-        try {
-            if (encode) {
-                byte[] send = encodeMessage(c, data);
-                if (Launcher.DEBUG_SERVER_LEVEL >= 2) {
-                    Console.output("encoding data:\n"+data);
-                    Console.output("</data>");
-                    Console.output("sending message:\n"+send);
-                    Console.output("</message>");
-                }
-                c.getServer().messageToClient(c.getSocket(), send);
-            //    if (this.getName().equals("HTTP"))
-              //      c.disconnect();
-            } else {
-                if (Launcher.DEBUG_SERVER_LEVEL >= 1) {
-                    Console.output("sending message:\n"+data);
-                }
-                c.getServer().messageToClient(c, data);
-              //  if (this.getName().equals("HTTP"))
-                //    c.disconnect();
-            }
-        } catch (Exception e) {
-            e.printStackTrace();
-        }
-    }
-    public void sendMessage(ServerConnection c, String data) {
-        if (Launcher.DEBUG_SERVER_LEVEL>=1) {
-            Console.output("sending message:\n"+data);
-        }
-        sendMessage(c,data,true);
+    public void sendText(ServerConnection c, String s) {
+        sendMessage(c, s);
     }
 
-    public void sendText(ServerConnection c, String data) { //override for sending plain text
-        if (Launcher.DEBUG_SERVER_LEVEL>=1) {
-            Console.output("sending message:\n"+data);
-        }
-        sendMessage(c,data,false);
+    public void sendBytes(ServerConnection c, byte[] b) {
+        server.send(c, b);
     }
 
+    // ------------------------------------------------------------- helpers
 
-    public void sendBytes(ServerConnection c, byte[] bytes) {
-        Server.debug_global(2,"Sending "+bytes.length+" bytes...");
-        try {
-            if (Launcher.DEBUG_SERVER_LEVEL>=3) {
-                Console.output("sending message:\n"+new String(bytes));
-            }
-            c.getServer().messageToClient(c.getSocket(), bytes);
-        } catch (Exception e) {
-            e.printStackTrace();
+    /** Position of the first {@code needle} in {@code hay} at or after {@code from}, or -1. */
+    protected static int indexOf(byte[] hay, byte[] needle, int from) {
+        outer:
+        for (int i = Math.max(0, from); i <= hay.length - needle.length; i++) {
+            for (int j = 0; j < needle.length; j++)
+                if (hay[i + j] != needle[j])
+                    continue outer;
+            return i;
         }
+        return -1;
     }
 
-    public static final int TCP = 0;
-    public static final int WEBSOCKET = 1;
-    public static final int HTTP = 3;
+    /** Drop the first {@code n} bytes of a connection's inbound buffer, keeping the rest. */
+    protected static void consume(ServerConnection c, byte[] all, int n) {
+        ByteArrayOutputStream in = c.inbound();
+        in.reset();
+        if (n < all.length)
+            in.write(all, n, all.length - n);
+    }
 
-
+    public Server getServer() { return server; }
+    public void setServer(Server s) { server = s; }
+    public int getPort() { return port; }
+    public void setPort(int p) { port = p; }
+    public String getName() { return name; }
+    public void setName(String n) { name = n; }
+    public int getIndex() { return index; }
 }

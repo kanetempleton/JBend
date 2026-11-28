@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JBend live demo</title>
+<meta name="description" content="A running JBend application: a Java backend written from the socket up, serving two multiplayer games.">
+<link rel="icon" href="favicon.ico">
+<style>
+:root { --bg: #131922; --panel: #1a2230; --ink: #e9e6dd; --dim: #9aa5b4; --rule: #2c3748; --tag: #e2b04a; --link: #7cc0ff; --ok: #8fd694; --bad: #ff8a80; }
+* { box-sizing: border-box; }
+html { background: var(--bg); }
+body { margin: 0; color: var(--ink); font: 15px/1.6 ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace; }
+main { max-width: 860px; margin: 0 auto; padding: 28px 18px 60px; }
+a { color: var(--link); }
+a:focus-visible, .play:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.crumbs { font-size: 13px; color: var(--dim); margin: 0 0 22px; }
+h1 { font-size: 30px; line-height: 1.15; margin: 0 0 6px; font-weight: 700; letter-spacing: -0.5px; }
+.lede { margin: 0 0 22px; max-width: 64ch; color: var(--dim); }
+.lede b { color: var(--ink); font-weight: 600; }
+h2 { font-size: 16px; margin: 40px 0 10px; font-weight: 700; }
+p { max-width: 70ch; }
+
+/* the hero is the server's own log, with live numbers */
+#console { background: #0c1118; border: 1px solid var(--rule); padding: 14px 16px; overflow-x: auto; font-size: 13.5px; line-height: 1.7; min-height: 214px; white-space: pre; }
+#console .t { color: var(--tag); }
+#console .n { color: var(--ok); }
+#console .d { color: var(--dim); }
+#console .bad { color: var(--bad); }
+.note { font-size: 13px; color: var(--dim); margin: 6px 0 0; }
+
+.games { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.game { border: 1px solid var(--rule); background: var(--panel); padding: 16px; display: flex; flex-direction: column; }
+.game h3 { margin: 0; font-size: 17px; }
+.game .year { color: var(--tag); font-size: 13px; margin: 2px 0 8px; }
+.game p { margin: 0 0 12px; font-size: 14px; color: var(--dim); flex: 1; }
+.play { display: inline-block; align-self: flex-start; padding: 8px 16px; background: var(--ink); color: var(--bg); text-decoration: none; font-weight: 700; }
+.play:hover { background: #fff; }
+.src { font-size: 13px; margin-top: 10px; }
+
+pre { background: #0c1118; border: 1px solid var(--rule); padding: 14px 16px; overflow-x: auto; font-size: 13px; line-height: 1.55; margin: 0; }
+pre .c { color: var(--dim); }
+pre .k { color: var(--tag); }
+ul { padding-left: 20px; max-width: 70ch; }
+li { margin: 4px 0; }
+footer { margin-top: 44px; padding-top: 14px; border-top: 1px solid var(--rule); font-size: 13px; color: var(--dim); }
+@media (max-width: 640px) { .games { grid-template-columns: 1fr; } h1 { font-size: 25px; } }
+</style>
+</head>
+<body>
+<main>
+<p class="crumbs"><a href="/jbend">kanetempleton.com / JBend</a> / live demo</p>
+<h1>This page was served by JBend</h1>
+<p class="lede">JBend is a Java backend I wrote from the socket up: its own HTTP server, WebSocket server,
+database layer, accounts and config language, with <b>no framework underneath</b>. This is one JBend
+process running right now. Below is what it is doing.</p>
+
+<div id="console" role="status" aria-label="Live server status">loading /api/status ...</div>
+<p class="note">Read from <a href="api/status">api/status</a> every five seconds, printed the way the launcher logs its own startup.</p>
+
+<h2>Two games run inside it</h2>
+<div class="games">
+  <div class="game">
+    <h3>JBGame</h3>
+    <div class="year">2021 &middot; Java server, canvas client</div>
+    <p>A multiplayer tile world. Walk an island, see other players move, chat. The server ticks five times
+       a second and streams the map in 50&times;50 sections. Play as a guest, or register and your position is saved.</p>
+    <a class="play" href="jbgame/pages/game/play.html">Play JBGame</a>
+    <div class="src"><a href="https://github.com/kanetempleton/JBGame">Source</a></div>
+  </div>
+  <div class="game">
+    <h3>Game Test</h3>
+    <div class="year">2018 &middot; Java NIO server, Swing client</div>
+    <p>My first multiplayer server, with its own packet format and a login screen. That is as far as it got,
+       and the page says so. The Java server runs as a thread here; the browser client speaks its original
+       protocol through a WebSocket bridge and shows every packet as it goes by.</p>
+    <a class="play" href="game2018/">Open the 2018 client</a>
+    <div class="src"><a href="https://github.com/kanetempleton/TCPServer">Server</a> &middot; <a href="https://github.com/kanetempleton/client">Client</a></div>
+  </div>
+</div>
+
+<h2>How a request gets here</h2>
+<pre>browser
+  |  https / wss
+Cloudflare
+  |
+Go web server (kanetempleton.com)      proxies /JBend/demo/ to 127.0.0.1:8090
+  |
+JBend HTTP server :8090 --------------- pages, game clients, docs, /api
+  |-- /ws/jbgame    -> WebSocket server :8091 -> JBGame engine (5 ticks/s)
+  |-- /ws/game2018  -> WebSocket bridge :8092 -> 2018 server, TCP :10018
+  '-- database thread -> MySQL (the same database the Go site uses)</pre>
+
+<h2>The whole application is one file</h2>
+<p>JBend's <code>Main</code> has two lines in it. What gets started is decided by <code>config/application.conf</code>.
+This is the one running this demo, comments trimmed:</p>
+<pre><span class="k">app-id:</span>jbend-demo
+
+<span class="k">dataserver:</span>
+source env:DB_DSN              <span class="c"># the Go site's database, from the same variable</span>
+prefix jbend_
+
+<span class="k">login:</span>
+sessions 7d
+
+<span class="k">webserver:</span>
+listen 8090
+bind 127.0.0.1
+home pages
+mount /jbgame build/jbgame     <span class="c"># JBGame's client, from its own repository</span>
+mount /game2018 build/game2018
+mount /docs build/docs
+upgrade /ws/jbgame 8091        <span class="c"># hand these WebSocket paths to the servers below</span>
+upgrade /ws/game2018 8092
+
+<span class="k">websocket:</span>
+listen 8091
+bind 127.0.0.1
+handler com.game.net.GameSocket
+
+<span class="k">app:</span>
+class com.game.Engine          <span class="c"># JBGame's game loop</span>
+
+<span class="k">app:</span>
+class server.Embedded          <span class="c"># the 2018 server, as a thread</span>
+
+<span class="k">bridge:</span>
+listen 8092
+bind 127.0.0.1
+target 127.0.0.1 10018         <span class="c"># WebSocket in, plain TCP out</span>
+
+<span class="k">caretaker:</span>
+interval 30m</pre>
+
+<h2>More</h2>
+<ul>
+  <li><a href="/JBend/docs/">Documentation</a>: guides, the config reference and the API.</li>
+  <li><a href="https://github.com/kanetempleton/JBend">JBend on GitHub</a>.</li>
+  <li><a href="/gamedev">My other games</a>, including a multiplayer C game that also runs in the browser.</li>
+</ul>
+
+<footer>Kane Templeton &middot; <a href="/">kanetempleton.com</a></footer>
+</main>
+<script>
+(function () {
+    var box = document.getElementById('console');
+    function esc(s) { return String(s).replace(/[&<>]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]; }); }
+    function up(sec) {
+        var d = Math.floor(sec / 86400), h = Math.floor(sec % 86400 / 3600), m = Math.floor(sec % 3600 / 60);
+        return (d ? d + 'd ' : '') + (d || h ? h + 'h ' : '') + m + 'm ' + (sec % 60) + 's';
+    }
+    function line(tag, text) { return '<span class="t">[' + tag + ']</span> ' + text + '\n'; }
+    function n(v) { return '<span class="n">' + esc(v) + '</span>'; }
+    function draw(s) {
+        var out = '<span class="d">JBend ' + esc(s.jbend) + ' on Java ' + esc(s.java) + '</span>\n';
+        out += line('Launcher', "application '" + esc(s.app) + "' " + esc(s.appVersion) + ', up ' + n(up(s.uptimeSeconds)));
+        if (s.database)
+            out += line('Database', (s.database.connected ? 'connected' : '<span class="bad">not connected</span>') + ', ' + n(s.database.queries) + ' queries run');
+        if (s.sessions !== undefined)
+            out += line('Login', n(s.sessions) + ' live session' + (s.sessions === 1 ? '' : 's'));
+        (s.servers || []).forEach(function (v) {
+            out += line(v.protocol, 'port ' + v.port + ': ' + n(v.connections) + ' open, ' + n(v.accepted) + ' accepted since start');
+        });
+        if (s.jbgamePlayers !== undefined)
+            out += line('JBGame', n(s.jbgamePlayers) + ' player' + (s.jbgamePlayers === '1' ? '' : 's') + ' in the world');
+        box.innerHTML = out;
+    }
+    function poll() {
+        fetch('api/status', { cache: 'no-store' }).then(function (r) { return r.json(); }).then(draw)
+            .catch(function () { box.innerHTML = '<span class="bad">The demo server is not answering right now.</span>'; });
+    }
+    poll();
+    setInterval(poll, 5000);
+})();
+</script>
+</body>
+</html>

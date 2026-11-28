@@ -1,31 +1,8 @@
 package com.func;
 
-import com.util.Tools;
-
+/** A line inside a block: a function name and its arguments, for example {@code listen 8080}. */
 public class Func extends ConfFunction {
-
-    private String function_name;
-    public Func(String fname, String[] fargs) {
-        super("Func["+fname+"]",fargs);
-        function_name=fname;
+    public Func(String name, String[] args, int line) {
+        super(name, args, line);
     }
-
-    public void execute() {
-        System.out.println(""+function_name+"("+Tools.comma_string(args())+")");
-    }
-
-    public String toString() {
-        String out = "Func_"+function_name+"(";
-        for (int i=0; i<args().length; i++) {
-            if (i==args().length - 1)
-                out += args(i)+"";
-            else
-                out += args(i)+" ";
-        }
-        out+=")";
-        return out;
-    }
-
-    public String function_name(){return function_name;}
-
 }

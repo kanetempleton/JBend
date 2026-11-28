@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Web server (HTTP) - JBend documentation</title>
+<link rel="stylesheet" href="docs.css">
+</head>
+<body>
+<noscript><p style="padding:8px 14px"><a href="index.html">JBend documentation: all pages</a></p></noscript>
+<main>
+<h1>Web server (HTTP)</h1>
+<p class="kind">com.server.protocol.HTTP, com.server.web.Request, com.server.web.Response</p>
+<p>The <code>webserver</code> block starts an HTTP/1.1 server implemented in <code>com.server.protocol.HTTP</code>: request parsing,
+keep-alive, static files, routes, cookies, sessions and a small JSON API. It answers GET, HEAD and POST.</p>
+
+<h2>What happens to a request</h2>
+<ol>
+<li>Your <code>handle(connection, request)</code> is asked first, if you gave the block a <code>handler</code> class. Return a response, or null to pass.</li>
+<li>A WebSocket handshake for a path named in an <code>upgrade</code> line is handed to that WebSocket server.</li>
+<li>Paths under <code>/api/</code> go to the <a href="#api">built-in endpoints</a>.</li>
+<li>A <code>route</code> maps the URL to a file.</li>
+<li>Otherwise the path is looked up under the <code>home</code> directory, or under a <code>mount</code>.</li>
+<li>Nothing found: a 404 page.</li>
+</ol>
+
+<h2>Static files</h2>
+<ul>
+<li>A directory serves its <code>index.html</code>.</li>
+<li>The content type comes from the file extension (HTML, CSS, JS, JSON, images, fonts, audio, video, PDF, WebAssembly and more; anything unknown is <code>application/octet-stream</code>).</li>
+<li>A request can never leave the home or mounted directories: <code>../</code> is resolved and refused, however it is encoded.</li>
+<li>Files and directories whose names start with a dot (<code>.git</code>, <code>.env</code>) are never served.</li>
+<li>Files up to 64 MB are served. Large files do not block other clients.</li>
+<li>To replace the built-in error pages, put <code>pages/status/404.html</code> (or <code>500.html</code>) in the home directory.</li>
+</ul>
+
+<h2>Page variables</h2>
+<p>A <code>set</code> line in the block defines a variable, and <code>{{jbend:name}}</code> in any served HTML, JS or CSS file is replaced
+with its value. It is meant for the few things a page cannot work out by itself:</p>
+<pre>webserver:
+listen 8080
+set ws-address wss://example.com/ws</pre>
+<pre>&lt;script&gt;var ws = new WebSocket("{{jbend:ws-address}}");&lt;/script&gt;</pre>
+
+<h2>Handlers</h2>
+<p>Extend <code>HTTP</code>, override <code>handle</code>, and name the class with <code>handler</code>:</p>
+<pre>public class Shop extends HTTP {
+
+    public Shop(String home, int port) { super(home, port); }
+
+    @Override
+    public Response handle(ServerConnection c, Request req) {
+        if (req.path.equals("/api/time"))
+            return Response.json("{\"now\":" + System.currentTimeMillis() + "}");
+
+        if (req.path.equals("/account")) {
+            if (req.user() == null)
+                return Response.redirect("/login.html");
+            return Response.html("&lt;h1&gt;Hello " + Response.htmlEscape(req.user()) + "&lt;/h1&gt;");
+        }
+
+        if (req.path.equals("/contact") &amp;&amp; req.is("POST")) {
+            String message = req.param("message", "");
+            // ... store it ...
+            return Response.text("Thanks.");
+        }
+        return null;
+    }
+}</pre>
+
+<h3>Request</h3>
+<div class="tablewrap"><table>
+<tr><th>Member</th><th>Is</th></tr>
+<tr><td><code>method</code>, <code>is("POST")</code></td><td>The HTTP method.</td></tr>
+<tr><td><code>path</code></td><td>The URL path, decoded, without the query string.</td></tr>
+<tr><td><code>param(name)</code>, <code>param(name, fallback)</code></td><td>A field from the query string or a URL-encoded form body.</td></tr>
+<tr><td><code>header(name)</code></td><td>A request header, case-insensitive.</td></tr>
+<tr><td><code>cookie(name)</code></td><td>A cookie's value.</td></tr>
+<tr><td><code>body</code>, <code>bodyText()</code></td><td>The raw body, for JSON or anything else.</td></tr>
+<tr><td><code>user()</code></td><td>The logged-in account name, or null.</td></tr>
+</table></div>
+
+<h3>Response</h3>
+<div class="tablewrap"><table>
+<tr><th>Factory</th><th>Makes</th></tr>
+<tr><td><code>Response.html(text)</code>, <code>.text(text)</code>, <code>.json(text)</code></td><td>A 200 with that content type.</td></tr>
+<tr><td><code>Response.bytes(contentType, data)</code></td><td>A 200 with any content.</td></tr>
+<tr><td><code>Response.redirect(location)</code></td><td>A 302.</td></tr>
+<tr><td><code>Response.status(code, text)</code></td><td>Any status with a plain-text body.</td></tr>
+<tr><td><code>.header(name, value)</code>, <code>.cookie(cookie)</code>, <code>.withStatus(code)</code></td><td>Chained onto any of the above.</td></tr>
+<tr><td><code>Response.htmlEscape(s)</code>, <code>Response.jsonEscape(s)</code></td><td>Escaping for text you put into HTML or a JSON string. Use them for anything a user typed.</td></tr>
+</table></div>
+
+<h3>Cookies</h3>
+<pre>return Response.html(page).cookie(new Cookie("theme", "dark").setAge(30 * 86400));</pre>
+<p><code>setHttpOnly(true)</code> hides a cookie from scripts and <code>setSecure(true)</code> restricts it to HTTPS. Cookies default to
+<code>Path=/</code> and <code>SameSite=Lax</code>.</p>
+
+<h2 id="deferred">Answering after a database query</h2>
+<p>A handler must return quickly, and a query's result arrives later on another thread. Return
+<code>Response.DEFERRED</code> and call <code>respond</code> from the query's callback:</p>
+<pre>@Override
+public Response handle(final ServerConnection c, Request req) {
+    if (!req.path.equals("/api/products"))
+        return null;
+    new ServerQuery(c, "SELECT name, price FROM products WHERE category = ?", req.param("category", "all")) {
+        public void done() {
+            if (failed()) { respond(c, Response.status(500, "Database error")); return; }
+            StringBuilder json = new StringBuilder("[");
+            for (int i = 0; i &lt; responseSize(); i++)
+                json.append(i &gt; 0 ? "," : "").append("{\"name\":\"").append(Response.jsonEscape(value(i, "name")))
+                    .append("\",\"price\":").append(value(i, "price")).append("}");
+            respond(c, Response.json(json.append("]").toString()));
+        }
+    };
+    return Response.DEFERRED;
+}</pre>
+<p>A deferred request that is never answered is closed after 60 seconds.</p>
+
+<h2 id="api">Built-in endpoints</h2>
+<div class="tablewrap"><table>
+<tr><th>Endpoint</th><th>Does</th></tr>
+<tr><td><code>GET /api/status</code></td><td>JSON: application name and version, uptime, each server's port and connection counts, database state, session count, and anything added with <code>putStatus</code>. Turn it off with <code>status off</code>.</td></tr>
+<tr><td><code>POST /api/register</code></td><td>Create an account. Only with a <code>login</code> block.</td></tr>
+<tr><td><code>POST /api/login</code></td><td>Log in; sets the session cookie.</td></tr>
+<tr><td><code>POST /api/logout</code></td><td>End the session.</td></tr>
+<tr><td><code>GET /api/me</code></td><td><code>{"user":"name"}</code> or <code>{"user":null}</code>.</td></tr>
+</table></div>
+<p>The account endpoints are described in <a href="accounts.html">Accounts and sessions</a>. Your <code>handle</code> runs first, so you can
+replace any of these by answering the same path yourself.</p>
+
+<h2 id="upgrade">WebSockets on the same port</h2>
+<p>Browsers, firewalls and reverse proxies are simplest with one port. <code>upgrade /ws 8081</code> makes the web server pass
+WebSocket handshakes for <code>/ws</code> to the WebSocket server on local port 8081 and relay the connection, so the
+WebSocket server can stay bound to 127.0.0.1. The visitor's address is passed along in <code>X-Forwarded-For</code>.</p>
+
+<h2>Limits and details</h2>
+<ul>
+<li>Request headers up to 16 KB; bodies up to <code>max-body</code> (1 MB by default). Larger requests get 431 or 413.</li>
+<li>Chunked request bodies are not supported; send a <code>Content-Length</code>.</li>
+<li>Connections are kept alive between requests and closed after 30 seconds idle.</li>
+<li>Every response carries <code>Content-Length</code>, <code>X-Content-Type-Options: nosniff</code> and <code>Server: JBend/2.0.0</code>.</li>
+<li>HTTPS is not built in. Put JBend behind a reverse proxy that terminates TLS; see <a href="deployment.html">Deployment</a>.</li>
+</ul>
+
+<h2>Code written for JBend 1.x</h2>
+<p>The 1.x hooks still work: <code>processGET(c, uri, resource, fields, values)</code> may return the bytes of a complete hand-built
+response, and <code>processPOST(c, uri, packetID, fields, values)</code> is called for form posts carrying a numeric <code>packet</code> field.
+The constants <code>HTTP.HTTP_OK</code> and friends, <code>fileHTML</code> and <code>multiHTMLResponse</code> are still there. New code should use <code>handle</code>.</p>
+</main>
+<script src="docs.js"></script>
+</body>
+</html>

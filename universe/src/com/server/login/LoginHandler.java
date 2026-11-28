@@ -1,347 +1,375 @@
 package com.server.login;
 
-import com.db.*;
-import com.server.entity.*;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.util.Base64;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+
+import javax.crypto.SecretKeyFactory;
+import javax.crypto.spec.PBEKeySpec;
+
 import com.Main;
-import com.server.web.*;
-import com.console.*;
+import com.console.Console;
+import com.db.DatabaseManager;
+import com.db.DatabaseUtility;
+import com.db.ServerQuery;
+import com.server.web.Response;
 
-import java.util.*;
-
+/**
+ * Accounts, sessions and bans.
+ *
+ * <ul>
+ * <li>Passwords are stored as salted PBKDF2-HMAC-SHA256 hashes, never in a
+ *     form that can be read back.</li>
+ * <li>A successful login creates a random session token. The browser holds it
+ *     in an HttpOnly cookie; the database holds only its SHA-256.</li>
+ * <li>Five wrong passwords for an account from one address lock that pair out
+ *     for five minutes.</li>
+ * <li>Banned accounts cannot log in, and banned addresses cannot connect to
+ *     any JBend server.</li>
+ * </ul>
+ *
+ * <p>The HTTP server exposes all of this as {@code /api/register},
+ * {@code /api/login}, {@code /api/logout} and {@code /api/me}. From your own
+ * code, call {@link #login}, {@link #register} or {@link #verify} and get the
+ * outcome in a callback.</p>
+ */
 public class LoginHandler extends DatabaseUtility implements Runnable {
 
+    /** Name of the session cookie. */
+    public static final String SESSION_COOKIE = "jbend_session";
 
-    private boolean awake;
-    private ArrayList<String> bannedUsers;
-    private ArrayList<String> bannedIPs;
-    private HashMap<String,Integer> pwAttempts;
-    private HashMap<String,Long> pwTimeouts;
+    private static final int PBKDF2_ITERATIONS = 120000;
+    private static final int MAX_ATTEMPTS = 5;
+    private static final long LOCKOUT_MS = 5 * 60 * 1000;
+    private static final int MAX_REGISTRATIONS_PER_HOUR = 5;
 
-    private static final int TIME_BETWEEN_CLEARING_LOGIN_ATTEMPTS = 300000; //5mins
+    /** What a login or registration attempt came to. */
+    public static class Result {
+        public final boolean ok;
+        /** Short machine-readable outcome: ok, invalid, taken, locked, banned, bad-username, bad-password, closed, error. */
+        public final String code;
+        /** A sentence fit to show the user. */
+        public final String message;
+        public String username;
+        /** The new session token, when {@code ok}. */
+        public String token;
+        public int privileges;
 
-    public LoginHandler() {
-        bannedIPs = new ArrayList<>();
-        bannedUsers = new ArrayList<>();
-        pwAttempts = new HashMap<>();
-        pwTimeouts = new HashMap<>();
-        awake=true;
-    }
+        Result(boolean ok, String code, String message) {
+            this.ok = ok;
+            this.code = code;
+            this.message = message;
+        }
 
-    @Override
-    public void run() {
-        initData();
-        Console.output("Login handler launched successfully!");
-       // Main.launcher.nextStage();
-        while (awake) {
-            pop();
+        public String toJSON() {
+            return "{\"ok\":" + ok + ",\"code\":\"" + code + "\",\"message\":\"" + Response.jsonEscape(message) + "\""
+                    + (username != null ? ",\"user\":\"" + Response.jsonEscape(username) + "\"" : "") + "}";
         }
     }
 
-    public void initData() {
-        new ServerQuery(Main.launcher.getLoginHandler(),"select name from bans where name!='none'") {
+    /** Receives the outcome of an asynchronous account operation. Called on the database thread. */
+    public interface Callback {
+        void result(Result r);
+    }
+
+    private static class Session {
+        final String user;
+        final long expires;
+        Session(String u, long e) { user = u; expires = e; }
+    }
+
+    private final ConcurrentHashMap<String, Session> sessions = new ConcurrentHashMap<>();
+    private final Set<String> bannedUsers = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+    private final Set<String> bannedIPs = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+    private final ConcurrentHashMap<String, long[]> attempts = new ConcurrentHashMap<>();      // key -> {count, lockedUntil}
+    private final ConcurrentHashMap<String, long[]> registrations = new ConcurrentHashMap<>(); // ip -> {count, windowStart}
+    private final SecureRandom random = new SecureRandom();
+
+    private int sessionSeconds = 7 * 24 * 3600;
+    private boolean registrationOpen = true;
+    private String users = "jbend_users", sessionTable = "jbend_sessions", bans = "jbend_bans";
+
+    public LoginHandler() { }
+
+    /** Create the tables if they don't exist, then load bans and live sessions. */
+    public void run() {
+        DatabaseManager db = Main.launcher.databaseManager();
+        if (db == null) {
+            Console.output("Login", "A login block needs a dataserver block before it. Accounts are disabled.");
+            Main.launcher.nextStage();
+            return;
+        }
+        users = db.table("users");
+        sessionTable = db.table("sessions");
+        bans = db.table("bans");
+        new ServerQuery(this, "CREATE TABLE IF NOT EXISTS " + users + " (id INT AUTO_INCREMENT PRIMARY KEY, username VARCHAR(32) NOT NULL UNIQUE, "
+                + "password VARCHAR(255) NOT NULL, email VARCHAR(190) NOT NULL DEFAULT '', privileges INT NOT NULL DEFAULT 0, "
+                + "created_at DATETIME DEFAULT CURRENT_TIMESTAMP)");
+        new ServerQuery(this, "CREATE TABLE IF NOT EXISTS " + sessionTable + " (token CHAR(64) PRIMARY KEY, username VARCHAR(32) NOT NULL, expires BIGINT NOT NULL)");
+        new ServerQuery(this, "CREATE TABLE IF NOT EXISTS " + bans + " (name VARCHAR(64) NOT NULL DEFAULT '', ip VARCHAR(64) NOT NULL DEFAULT '')");
+        new ServerQuery(this, "DELETE FROM " + sessionTable + " WHERE expires < ?", System.currentTimeMillis());
+        new ServerQuery(this, "SELECT name, ip FROM " + bans) {
             public void done() {
-                for (String x: this.getResponses()) {
-                    //System.out.println("banned user="+DatabaseManager.getValue(x,"name"));
-                    bannedUsers.add(DatabaseManager.getValue(x,"name"));
+                for (int i = 0; i < responseSize(); i++) {
+                    if (value(i, "name") != null && !value(i, "name").isEmpty())
+                        bannedUsers.add(value(i, "name").toLowerCase());
+                    if (value(i, "ip") != null && !value(i, "ip").isEmpty())
+                        bannedIPs.add(value(i, "ip"));
                 }
-                new ServerQuery(Main.launcher.getLoginHandler(),"select ip from bans where ip!='none'") {
+            }
+        };
+        new ServerQuery(this, "SELECT token, username, expires FROM " + sessionTable) {
+            public void done() {
+                for (int i = 0; i < responseSize(); i++)
+                    sessions.put(value(i, "token"), new Session(value(i, "username"), Long.parseLong(value(i, "expires"))));
+                if (!failed())
+                    Console.output("Login", "Ready. " + sessions.size() + " live sessions, " + (bannedUsers.size() + bannedIPs.size()) + " bans.");
+                Main.launcher.nextStage();
+            }
+        };
+    }
+
+    // -------------------------------------------------------------- config
+
+    /** How long a login lasts, in seconds. Default one week. */
+    public void setSessionSeconds(int s) { sessionSeconds = Math.max(60, s); }
+    public int sessionSeconds() { return sessionSeconds; }
+    /** Allow or refuse new registrations. */
+    public void setRegistrationOpen(boolean b) { registrationOpen = b; }
+
+    // ------------------------------------------------------------ accounts
+
+    /** Create an account and log it in. */
+    public void register(final String username, final String password, final String email, final String ip, final Callback cb) {
+        if (!registrationOpen) {
+            cb.result(new Result(false, "closed", "Registration is closed."));
+            return;
+        }
+        if (username == null || !username.matches("[A-Za-z0-9_]{3,20}")) {
+            cb.result(new Result(false, "bad-username", "Usernames are 3 to 20 letters, digits or underscores."));
+            return;
+        }
+        if (password == null || password.length() < 6 || password.length() > 72) {
+            cb.result(new Result(false, "bad-password", "Passwords are 6 to 72 characters."));
+            return;
+        }
+        long now = System.currentTimeMillis();
+        long[] reg = registrations.get(ip);
+        if (reg != null && now - reg[1] < 3600000 && reg[0] >= MAX_REGISTRATIONS_PER_HOUR) {
+            cb.result(new Result(false, "locked", "Too many accounts created from this address. Try again later."));
+            return;
+        }
+        final String mail = email == null ? "" : (email.length() > 190 ? email.substring(0, 190) : email);
+        new ServerQuery(this, "SELECT COUNT(*) FROM " + users + " WHERE username = ?", username) {
+            public void done() {
+                if (failed()) {
+                    cb.result(new Result(false, "error", "The account service is unavailable right now."));
+                    return;
+                }
+                if (count() > 0) {
+                    cb.result(new Result(false, "taken", "That username is taken."));
+                    return;
+                }
+                new ServerQuery(LoginHandler.this, "INSERT INTO " + users + " (username, password, email) VALUES (?, ?, ?)", username, hash(password), mail) {
                     public void done() {
-                        for (String x: this.getResponses()) {
-                            //System.out.println("banned ip="+DatabaseManager.getValue(x,"ip"));
-                            bannedIPs.add(DatabaseManager.getValue(x,"ip"));
+                        if (failed()) {
+                            cb.result(new Result(false, "taken", "That username is taken."));
+                            return;
                         }
-                        Main.launcher.nextStage();
+                        long t = System.currentTimeMillis();
+                        long[] r = registrations.get(ip);
+                        if (r == null || t - r[1] >= 3600000)
+                            registrations.put(ip, new long[]{1, t});
+                        else
+                            r[0]++;
+                        Console.output("Login", "New account: " + username);
+                        Result res = new Result(true, "ok", "Account created.");
+                        res.username = username;
+                        res.token = openSession(username);
+                        cb.result(res);
                     }
                 };
-                //Main.launcher.nextStage();
             }
         };
     }
 
-    public void loginCheck(ServerConnection c, String user, String pass) {
-        if (userBanned(user) || user.equalsIgnoreCase("none")) {
-            c.sendText("urbannedgtfo");
-            return;
-        }
-        if (pwTimeouts.containsKey(user)) {
-            if (System.currentTimeMillis()>=pwTimeouts.get(user)) {
-                pwTimeouts.remove(user);
-            } else {
-                pwTimeouts.put(user, System.currentTimeMillis() + TIME_BETWEEN_CLEARING_LOGIN_ATTEMPTS);
-                c.sendText("toomanyattempts");
-                return;
-            }
-        }
-        try {
-            if (Main.launcher.USING_LOGIN_ENCRYPTION) {
-                String sendpw = "";
-                byte[] k = (new String("jjf8943hr203hfao")).getBytes();//block size = 16
-                byte[] IV = (new String("1234567890abcdef")).getBytes();
-                String cat = "" + (new String(IV)) + "";
-                String checkq = "SELECT COUNT(*) FROM users WHERE username='" + user + "';";
-                String q = "SELECT password FROM users WHERE username='" + user + "';";
-                String info = user + "," + pass;
-                //new ServerQuery(this,Main.launcher.getWebserver(),c,ServerQuery.LOGIN_REQUEST,q);
-                c.setName(user);
-                new ServerQuery(this, c.getServer(), c, ServerQuery.CHECK_FOR_USER, checkq, q, new String[]{info});
-            } else {
-                String sendpw = "";
-               // byte[] k = (new String("jjf8943hr203hfao")).getBytes();//block size = 16
-               // byte[] IV = (new String("1234567890abcdef")).getBytes();
-               // String cat = "" + (new String(IV)) + "";
-                String checkq = "SELECT COUNT(*) FROM users WHERE username='" + user + "';";
-                String q = "SELECT password FROM users WHERE username='" + user + "';";
-                String info = user + "," + pass;
-                //new ServerQuery(this,Main.launcher.getWebserver(),c,ServerQuery.LOGIN_REQUEST,q);
-                c.setName(user);
-                new ServerQuery(this, c.getServer(), c, ServerQuery.CHECK_FOR_USER, checkq, q, new String[]{info});
-            }
-        } catch (Exception e) {
-            e.printStackTrace(); //fuck bounds checkin ass bitch
-        }
+    /** Check a username and password and, if they match, open a session. */
+    public void login(final String username, final String password, final String ip, final Callback cb) {
+        check(username, password, ip, true, cb);
     }
 
-    public void registerNewUser(ServerConnection c, String user, String pass, String email) {
-        if (user.equalsIgnoreCase("none")) {
-            c.sendText("registeralreadyexists");
+    /** Check a username and password without opening a session. For logins that don't use cookies, such as a game socket. */
+    public void verify(final String username, final String password, final String ip, final Callback cb) {
+        check(username, password, ip, false, cb);
+    }
+
+    private void check(final String username, final String password, final String ip, final boolean session, final Callback cb) {
+        if (username == null || password == null || username.isEmpty() || username.length() > 32 || password.length() > 72) {
+            cb.result(new Result(false, "invalid", "Wrong username or password."));
             return;
         }
-        email = email.replace("%40","@");
-        boolean ucheck = usernameCheck(user);
-        boolean pcheck = passwordCheck(pass);
-        boolean echeck = emailCheck(email);
-        if (!ucheck) {
-            c.sendText("failedusercheck");
-          //  c.disconnect();
+        final String key = username.toLowerCase() + "|" + ip;
+        long[] a = attempts.get(key);
+        if (a != null && a[1] > System.currentTimeMillis()) {
+            cb.result(new Result(false, "locked", "Too many failed attempts. Try again in a few minutes."));
             return;
         }
-        if (!pcheck) {
-            c.sendText("failedpwcheck");
-            //c.disconnect();
+        if (bannedUsers.contains(username.toLowerCase())) {
+            cb.result(new Result(false, "banned", "This account is banned."));
             return;
         }
-        if (!echeck) {
-            c.sendText("failedemailcheck");
-          //  c.disconnect();
-            return;
-        }
-        String sendpw = "";
-        byte[] k = (new String("jjf8943hr203hfao")).getBytes();//block size = 16
-        byte[] IV = (new String("1234567890abcdef")).getBytes();//
-        String cat = ""+(new String(IV))+"";
-       // String cpw = "jf9p8Nd1#(RU-="+pass.substring(0,pass.length()/2)+"fafKFF:b,23"+pass.substring(pass.length()/2)+"z";
-        //System.out.println("cpw");
-        String crp = Main.launcher.cryptography().bytesToHex(Main.launcher.cryptography().cbcEncrypt(pass.getBytes(),k,IV));
-        sendpw = cat+crp;//cat+crp;
-        String spw = ""+sendpw;
-        String mmail = ""+email;
-        new ServerQuery(Main.launcher.getLoginHandler(),c,"select COUNT(*) from users where email='"+email+"';") {
+        new ServerQuery(this, "SELECT username, password, privileges FROM " + users + " WHERE username = ?", username) {
             public void done() {
-                if (Integer.parseInt(this.getResponse())==0) { //ok!
-                    String checkq = "SELECT COUNT(*) FROM users WHERE username='"+user+"';";
-                    String q = "INSERT INTO users(username,password,email,privileges) VALUES('"+user+"','"+spw+"','"+mmail+"',0);";
-                    new ServerQuery(Main.launcher.getLoginHandler(),c.getServer(),c,ServerQuery.CHECK_FOR_USER,checkq,q);
-                } else if (Integer.parseInt(this.getResponse())==1) { //existing email
-                    this.sendHTTP("dupeemail");
-                    this.close();
-                } else { //multiple players exist - delete the entire database
-                    this.sendHTTP("whatthefucklmao");
-                    this.close();
+                if (failed()) {
+                    cb.result(new Result(false, "error", "The account service is unavailable right now."));
+                    return;
                 }
+                if (responseSize() == 0 || !matches(password, value("password"))) {
+                    long[] at = attempts.get(key);
+                    if (at == null)
+                        attempts.put(key, at = new long[]{0, 0});
+                    if (++at[0] >= MAX_ATTEMPTS) {
+                        at[0] = 0;
+                        at[1] = System.currentTimeMillis() + LOCKOUT_MS;
+                        Console.output("Login", "Locked " + username + " from " + ip + " for 5 minutes.");
+                    }
+                    cb.result(new Result(false, "invalid", "Wrong username or password."));
+                    return;
+                }
+                attempts.remove(key);
+                Result res = new Result(true, "ok", "Logged in.");
+                res.username = value("username");
+                try {
+                    res.privileges = Integer.parseInt(value("privileges"));
+                } catch (NumberFormatException e) { /* stays 0 */ }
+                if (session)
+                    res.token = openSession(res.username);
+                cb.result(res);
             }
         };
-
-
     }
 
-    public void serverAction(ServerQuery q) {
-        switch (q.type()) {
-            case ServerQuery.CHECK_FOR_USER:
-                if (Integer.parseInt(q.getResponse()) > 0) {
-                    if (q.getPayload().startsWith("INSERT")) { //registration
-                        q.sendHTTP("registeralreadyexists");
-                        q.close();
-                    }
-                    else if (q.getPayload().startsWith("SELECT")) { //login requests
-                        String loginInfo = q.getExtraData(0);
-                        new ServerQuery(this,q.fromConnection().getServer(),q.fromConnection(),ServerQuery.LOGIN_REQUEST,q.getPayload(),loginInfo);
-                    }
-                } else {
-                    if (q.getPayload().startsWith("INSERT")) //
-                        new ServerQuery(this, q.fromConnection().getServer(), q.fromConnection(), ServerQuery.REGISTER_REQUEST, q.getPayload());
-                    else if (q.getPayload().startsWith("SELECT")) {
-                        q.sendHTTP("logindne");
-                        q.close();
-                    }
-                }
-                break;
-            case ServerQuery.REGISTER_REQUEST:
-                //q.fromServer().getAPI().sendMessage(q.fromConnection(),HTTP.HTTP_OK+"registersuccess");
-                q.sendHTTP("registersuccess");
-                q.close();
-                //q.fromConnection().setNeedsReply(false);
-                //q.fromConnection().disconnect(Main.launcher.getWebserver());
-                break;
-            case ServerQuery.LOGIN_REQUEST:
-               // System.out.println("login request result: "+q.getResponse());
-                String result = "";
-                if (Main.launcher.USING_LOGIN_ENCRYPTION) {
-                    String[] rs = q.getResponse().split("=");
-                    if (rs.length != 2) {
-                        Console.output("login format error: couldn't find password");
-                        q.sendHTTP("loginsilly");
-                        q.close();
-                        return;
-                    }
-                    result = q.getResponse().split("=")[1];
-                    if (result.length() <= 16) {
-                        Console.output("login format error: password too short");
-                        q.sendHTTP("loginsilly");
-                        q.close();
-                        return;
-                    }
-                    byte[] k = (new String("jjf8943hr203hfao")).getBytes();//block size = 16
-                    String iv = result.substring(0, 16); //get IV from the password
-                    byte[] IV = iv.getBytes();
-                    String cat = "" + (new String(IV)) + "";
-                    String cppw = result.substring(16);
-                    byte[] cpw = Main.launcher.cryptography().hexToBytes(cppw);
-                    byte[] decpw = Main.launcher.cryptography().cbcDecrypt(cpw, k, IV);
-                    result = new String(decpw);
-                } else {
-                    result = q.getResponse().split("=")[1];
-                }
-                if (result.length() > 0 && q.getPayload().contains(",")) {
-                    String pwCheck = q.getPayload().split(",")[1];
+    // ------------------------------------------------------------ sessions
 
-                    if (pwCheck.equals(result)) {
-                        q.addCookie(new Cookie("usr",q.fromConnection().getName(),"/"));
-                      //  q.addCookie(new Cookie("ukey",q.fromConnection().getName(),"/"));
-                        q.sendHTTP("loginsuccess");
-                        q.close();
-                        pwAttempts.remove(q.fromConnection().getName());
-                    } else {
-                        String user = q.fromConnection().getName();
-                        if (!pwAttempts.containsKey(user)) {
-                            pwAttempts.put(user,1);
-                            q.sendHTTP("logininvalid");
-                            q.close();
-                        } else {
-                            int kount = pwAttempts.remove(user);
-                           // pwAttempts.remove(user);
-                            pwAttempts.put(user,kount+1);
-                            if (kount+1>=5) {
-                                pwTimeouts.put(user,System.currentTimeMillis()+TIME_BETWEEN_CLEARING_LOGIN_ATTEMPTS);
-                                //pwAttempts.remove(user);
-                                q.sendHTTP("toomanyattempts");
-                                q.close();
-                            } else {
-                                q.sendHTTP("logininvalid");
-                                q.close();
-                            }
-                        }
-                    }
-                } else {
-                    q.sendHTTP("loginsilly");
-                    q.close();
-                }
-                break;
+    private String openSession(String username) {
+        byte[] raw = new byte[32];
+        random.nextBytes(raw);
+        String token = hex(raw);
+        long expires = System.currentTimeMillis() + sessionSeconds * 1000L;
+        String stored = sha256(token);
+        sessions.put(stored, new Session(username, expires));
+        new ServerQuery(this, "INSERT INTO " + sessionTable + " (token, username, expires) VALUES (?, ?, ?)", stored, username, expires);
+        return token;
+    }
+
+    /** The account a session token belongs to, or null if the token is missing, unknown or expired. */
+    public String sessionUser(String token) {
+        if (token == null || token.length() != 64)
+            return null;
+        String stored = sha256(token);
+        Session s = sessions.get(stored);
+        if (s == null)
+            return null;
+        if (s.expires < System.currentTimeMillis() || bannedUsers.contains(s.user.toLowerCase())) {
+            sessions.remove(stored);
+            return null;
+        }
+        return s.user;
+    }
+
+    /** End a session. */
+    public void logout(String token) {
+        if (token == null || token.length() != 64)
+            return;
+        String stored = sha256(token);
+        if (sessions.remove(stored) != null)
+            new ServerQuery(this, "DELETE FROM " + sessionTable + " WHERE token = ?", stored);
+    }
+
+    public int sessionCount() { return sessions.size(); }
+
+    // ---------------------------------------------------------------- bans
+
+    public boolean ipBanned(String ip) { return ip != null && bannedIPs.contains(ip); }
+    public boolean userBanned(String name) { return name != null && bannedUsers.contains(name.toLowerCase()); }
+
+    public void banUser(String name) {
+        if (bannedUsers.add(name.toLowerCase()))
+            new ServerQuery(this, "INSERT INTO " + bans + " (name, ip) VALUES (?, '')", name.toLowerCase());
+    }
+
+    public void banIP(String ip) {
+        if (bannedIPs.add(ip))
+            new ServerQuery(this, "INSERT INTO " + bans + " (name, ip) VALUES ('', ?)", ip);
+    }
+
+    public void unbanUser(String name) {
+        if (bannedUsers.remove(name.toLowerCase()))
+            new ServerQuery(this, "DELETE FROM " + bans + " WHERE name = ?", name.toLowerCase());
+    }
+
+    public void unbanIP(String ip) {
+        if (bannedIPs.remove(ip))
+            new ServerQuery(this, "DELETE FROM " + bans + " WHERE ip = ?", ip);
+    }
+
+    public Set<String> bannedUsers() { return new HashSet<>(bannedUsers); }
+    public Set<String> bannedIPs() { return new HashSet<>(bannedIPs); }
+
+    // -------------------------------------------------------------- hashing
+
+    /** Hash a password for storage: {@code pbkdf2$iterations$salt$hash}, salt and hash in Base64. */
+    public String hash(String password) {
+        byte[] salt = new byte[16];
+        random.nextBytes(salt);
+        return "pbkdf2$" + PBKDF2_ITERATIONS + "$" + Base64.getEncoder().encodeToString(salt) + "$"
+                + Base64.getEncoder().encodeToString(pbkdf2(password, salt, PBKDF2_ITERATIONS));
+    }
+
+    /** True if {@code password} is the one {@code stored} was made from. */
+    public static boolean matches(String password, String stored) {
+        if (password == null || stored == null)
+            return false;
+        String[] p = stored.split("\\$");
+        if (p.length != 4 || !p[0].equals("pbkdf2"))
+            return false;
+        try {
+            byte[] expected = Base64.getDecoder().decode(p[3]);
+            byte[] actual = pbkdf2(password, Base64.getDecoder().decode(p[2]), Integer.parseInt(p[1]));
+            return MessageDigest.isEqual(expected, actual);
+        } catch (IllegalArgumentException e) {
+            return false;
         }
     }
 
-
-
-    //password max length = 20, min length = 6
-    private boolean passwordCheck(String pw) {
-        if (pw.length()<6 || pw.length()>20)
-            return false;
-        for (byte b: pw.getBytes()) {
-            if (!allowedByte_password(b))
-                return false;
+    private static byte[] pbkdf2(String password, byte[] salt, int iterations) {
+        try {
+            PBEKeySpec spec = new PBEKeySpec(password.toCharArray(), salt, iterations, 256);
+            return SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).getEncoded();
+        } catch (Exception e) {
+            throw new IllegalStateException("PBKDF2 is not available in this JVM", e);
         }
-        return true;
     }
 
-
-    //username max length = 14, min length = 1
-    private boolean usernameCheck(String un) {
-        if (un.length()<1 || un.length()>14)
-            return false;
-        for (byte b: un.getBytes()) {
-            if (!allowedByte_username(b))
-                return false;
+    private static String sha256(String s) {
+        try {
+            return hex(MessageDigest.getInstance("SHA-256").digest(s.getBytes(StandardCharsets.UTF_8)));
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
         }
-        return true;
     }
 
-    //min length = 5 (a@b.c) max length = 100???
-    //must include @ sign duh
-    private boolean emailCheck(String em) {
-        if (em.length()<5 || em.length()>100)
-            return false;
-        boolean flag = false;
-        for (byte b: em.getBytes()) {
-            if (b==64)
-                flag=true;
-            if (!allowedByte_email(b))
-                return false;
-        }
-        return flag;
+    private static String hex(byte[] b) {
+        StringBuilder s = new StringBuilder();
+        for (byte x : b)
+            s.append(String.format("%02x", x));
+        return s.toString();
     }
 
-    //password must be:
-    //only printable chars, not the @ sign
-    private boolean allowedByte_password(byte b) {
-        int x = (int)b;
-        if (x<32 || x>126 || x==64)
-            return false;
-        return true;
-    }
-
-    //email must be:
-    //only printable chars
-    private boolean allowedByte_email(byte b) {
-        int x = (int)b;
-        if (x<32 || x>126)
-            return false;
-        return true;
-    }
-
-    //usernames should only allow:
-    //spaces, numbers, letters
-    private boolean allowedByte_username(byte b) {
-        int x = (int)b;
-        if (x==32 || x>=48&&x<=57 || x>=65&&x<=90 || x>=97&&x<=122)
-            return true;
-        return false;
-    }
-
-
-    public boolean userBanned(String u) {
-        return bannedUsers.contains(u);
-    }
-
-    public boolean ipBanned(String u) {
-        return bannedIPs.contains(u);
-    }
-
-    //these methods are not permanent; no data put into database
-    public void addToBannedUsers(String u) {
-        bannedUsers.add(u);
-    }
-
-    public void addToBannedIPs(String u) {
-        bannedIPs.add(u);
-    }
-
-    public void removeBannedUser(String u) {
-        bannedUsers.remove(u);
-    }
-
-    public void removeBannedIP(String u) {
-        bannedIPs.remove(u);
-    }
-
-
-
+    public void serverAction(ServerQuery q) { }
 }

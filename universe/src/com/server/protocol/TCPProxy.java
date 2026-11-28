@@ -1,165 +1,108 @@
 package com.server.protocol;
 
+import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
+import java.util.Locale;
+
+import com.console.Console;
 import com.server.entity.ServerConnection;
-import com.console.*;
-import java.util.*;
-import com.server.*;
-import com.Launcher;
 
-public class TCPProxy extends Protocol {
+/**
+ * A reverse proxy that picks a backend by the request's {@code Host} header,
+ * so several sites or applications can share one public port:
+ *
+ * <pre>
+ * proxy:
+ * listen 80
+ * map example.com 8080
+ * map game.example.com 8081
+ * default 8080
+ * </pre>
+ *
+ * <p>It reads the first request's headers to find the host, connects to the
+ * mapped port on this machine, and from then on relays bytes both ways
+ * untouched, which means WebSocket upgrades pass straight through.</p>
+ */
+public class TCPProxy extends Protocol implements Upstream.Sink {
 
-    private int portNum;
-    private HashMap<String,Integer> portMap;
-    private HashMap<String,Server> serverMap;
-    private Client proxyClient;
+    private static final byte[] CRLFCRLF = {'\r', '\n', '\r', '\n'};
+    private final HashMap<String, Integer> portMap = new HashMap<>();
+    private int defaultPort = -1;
+    private String backendHost = "127.0.0.1";
 
     public TCPProxy(int port) {
-        super();
-        portNum=port;
-        portMap=new HashMap();
-        serverMap = new HashMap();
-        proxyClient = null;
+        super("Proxy", Protocol.PROXY, port);
     }
 
-    private static final String WELCOME_GREETING = "supnoob";
-
+    /** Send requests for {@code host} to {@code port} on the backend machine. */
     public void mapPort(String host, int port) {
-        System.out.println("[TCPProxy] Added mapping for "+host+" to "+port);
-        portMap.put(host,port);
+        portMap.put(host.toLowerCase(Locale.ROOT), port);
+        Console.output(getName(), host + " -> " + backendHost + ":" + port);
     }
+
+    /** Where requests for unmapped hosts go. Without a default they get a 502. */
+    public void setDefaultPort(int port) { defaultPort = port; }
+    /** The machine the backends run on. Default 127.0.0.1. */
+    public void setBackendHost(String h) { backendHost = h; }
 
     public int forwardPort(String host) {
-        if (portMap.containsKey(host))
-            return portMap.get(host);
-        return 80;
-    }
-
-    public void mapServer(String host, Server s) {
-
-    }
-
-    public Server forwardServer(String host) {
-        return serverMap.get(host);
-    }
-
-    /* processMessage(c,data):
-        currently functions as a simple echo server
-     */
-    public void processMessage(ServerConnection c, String data) {
-         Console.output("message received from "+c.toShortString()+" ; length = "+data.length());
-         if (Launcher.DEBUG_SERVER_LEVEL >= 1) {
-             Console.output("data: "+data);
-         }
-
-         String[] lines = data.split("\\r\\n");
-         String uri = "/";
-         String method = "GET";
-         if (lines.length>0 && lines[0].split(" ").length>=2) {
-             if (lines[0].split(" ")[0].equals("GET")) {
-                 uri = lines[0].split(" ")[1];
-           //      Console.output("uri identified: "+uri);
-             } else {
-                 method = lines[0].split(" ")[0];
-                 uri = lines[0].split(" ")[1];
-             }
-         }
-         String host = "";
-         for (String l:lines) {
-             if (l.contains("Host: "))
-                 host = l.replace(" ","").split(":")[1];
-         }
-       //  Console.output("proxying http host: "+host+" : "+method+" "+uri);
-         int pport = forwardPort(host);
-         if (pport!=this.portNum) {
-             Console.output("found mapping: "+host+": "+method+" "+uri+" ---> "+pport);
-         }
-         proxyClient = new Client(host,pport);
-         proxyClient.connectToServer(data);
-         //Console.output("escape line");
-         String resp = "";
-         String dat = proxyClient.getResponseData();
-         if (uri.contains(".js")) {
-             resp = filterJSResponse(dat);
-         }
-         else {
-             resp = dat.replace("\\0","");
-         }
-         int kount = 0;
-         for (int i=0; i<resp.getBytes().length; i++) {
-             if (resp.getBytes()[i] == 0) {
-                 //System.out.println("zero byte found");
-                 break;
-             } else {
-                 kount++;
-             }
-         }
-         byte[] outbyte = new byte[kount];
-         kount=0;
-         for (int i=0; i<resp.getBytes().length; i++) {
-             if (resp.getBytes()[i] != 0)
-                 outbyte[kount++]=resp.getBytes()[i];
-         }
-         String outstring = new String(outbyte);
-         if (resp!=null) {
-            // Console.output("got response of length " + resp.length());
-            // Console.output("forwarding response of length " + outstring.length());
-            // System.out.print("bytes = [");
-            // for (int i=0; i<10; i++) {
-            //     System.out.print(resp.getBytes()[outstring.getBytes().length-1-10+i]+", ");
-            // }
-             //System.out.println("]");
-             c.sendMessage(outstring);
-             c.disconnect();
-         }
-         else {
-             Console.output("null response");
-         }
-
-//         Main.launcher.getServer(pport).
-
-        /*if (!c.isWelcome()) {
-            if (data.equals(WELCOME_GREETING)) {
-                c.setWelcome(true);
-            } else {
-                Console.output("connection not following welcoming protocol... goodbye :) "+c);
-                c.sendMessage("You are not welcome.");
-                c.disconnect();
-            }
-        }
-        // System.out.println("Echoing data back to client...");
-        // sendMessage(c,data);
-        if (data.startsWith("pong::")) {
-            if (data.split("::").length<2) {
-                c.pong("kms");
-            } else {
-                c.pong(data.split("::")[1]);
-            }
-        }*/
-    }
-
-    private String filterJSResponse(String resp) {
-        String[] content = resp.split("\r\n");
-        Console.output("filtering JS content, crlf splits: "+content.length);
-        String out = "";
-        for (String blox : content) {
-            Console.output("testing block length "+blox.length()+":\n"+blox);
-            if (blox.contains("HTTP") && blox.contains("200") && blox.contains("OK"))
-                continue;
-            if (blox.contains("Content-Type:") && blox.contains("javascript"))
-                continue;
-            if (blox.length()<1)
-                continue;
-            out += blox;
-        }
-        out = out.replace("\r\n"," ").replace("\r"," ");
-        Console.output("final filtered content:\n"+out);
-        return out;
+        Integer p = host == null ? null : portMap.get(host.toLowerCase(Locale.ROOT));
+        return p != null ? p : defaultPort;
     }
 
     @Override
-    public void processCustomMessage(ServerConnection c, String data) { }
-    public int getPort() { return portNum; }
-    public int getID() { return Protocol.TCP;}
-    public String getName() { return "TCP";}
+    public void receive(ServerConnection c, byte[] data) {
+        c.countIn(data.length);
+        if (c.has("proxied")) {
+            if (!Upstream.write(c, data))
+                c.kill();
+            return;
+        }
+        c.inbound().write(data, 0, data.length);
+        byte[] all = c.inbound().toByteArray();
+        int end = indexOf(all, CRLFCRLF, 0);
+        if (end < 0) {
+            if (all.length > 16 * 1024)
+                c.kill();
+            return;
+        }
+        String host = null;
+        for (String line : new String(all, 0, end, StandardCharsets.ISO_8859_1).split("\r\n")) {
+            if (line.toLowerCase(Locale.ROOT).startsWith("host:")) {
+                host = line.substring(5).trim();
+                int colon = host.lastIndexOf(':');
+                if (colon > 0 && !host.endsWith("]"))
+                    host = host.substring(0, colon);
+            }
+        }
+        int port = forwardPort(host);
+        if (port <= 0 || port == getPort()) {
+            String body = "No backend is mapped for this host.";
+            getServer().send(c, ("HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: " + body.length()
+                    + "\r\nConnection: close\r\n\r\n" + body).getBytes(StandardCharsets.ISO_8859_1));
+            c.disconnect();
+            return;
+        }
+        getServer().debug(1, "Proxy " + host + " -> " + port);
+        c.inbound().reset();
+        c.set("proxied", Boolean.TRUE);
+        Upstream.open(c, backendHost, port, this);
+        Upstream.write(c, all);
+    }
 
+    @Override
+    public void processMessage(ServerConnection c, String data) { }
+
+    @Override
+    public void onDisconnect(ServerConnection c) {
+        Upstream.close(c);
+    }
+
+    public void data(ServerConnection c, byte[] bytes) {
+        getServer().send(c, bytes);
+    }
+
+    public void closed(ServerConnection c, String reason) {
+        c.disconnect();
+    }
 }

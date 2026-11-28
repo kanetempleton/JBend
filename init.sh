@@ -1,16 +1,12 @@
 #!/bin/bash
-
-echo '#ignore_settings_by:=placing_#_at_start_of_field_name=;
-db_addr:=127.0.0.1=;
-db_name:=jbend=;
-db_user:=root=;
-db_pass:=admin=;
-ws_addr:=ws://127.0.0.1:42069/ws=;
-' > universe/env.cfg
-
-echo '/login -> /pages/login/login.html
-/login.js -> /pages/login/login.js' > universe/routes.cfg
-
-mkdir universe/logs
-mkdir universe/out
-
+# First-time setup: create the config file from the example and build.
+set -e
+cd "$(dirname "$0")"
+if [ -f universe/config/application.conf ]; then
+    echo "universe/config/application.conf already exists; leaving it alone."
+else
+    cp universe/config/application.conf.example universe/config/application.conf
+    echo "Created universe/config/application.conf"
+fi
+./build.sh
+echo "Run ./run.sh and open http://localhost:8080"

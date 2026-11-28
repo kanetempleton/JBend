@@ -1,36 +1,22 @@
 package com;
 
-
-import com.util.*;
-
+/**
+ * The entry point, and deliberately almost empty. Everything a JBend
+ * application does is described in {@code config/application.conf}: which
+ * servers to start, on which ports, with which handlers, and against which
+ * database. See the documentation for the file's format.
+ *
+ * <pre>
+ * java -cp ... com.Main                    reads config/application.conf
+ * java -cp ... com.Main path/to/other.conf reads that file instead
+ * </pre>
+ */
 public class Main {
 
     public static Launcher launcher;
 
     public static void main(String[] args) {
-
-        String x = "";
-
-       // Tools.testchop();
-
-
-
-        for (int i=0; i<args.length; i++) {
-            String a = args[i];
-            switch (i) {
-                case 0:
-                    if (a.equalsIgnoreCase("local")) {
-                        x = a;
-                    }
-                    break;
-            }
-        }
-
-      //  launcher = new Launcher();
-        //new Thread(launcher).start();
-        //launcher.addStandardThreads();
-       // launcher.startThreads();
+        launcher = new Launcher(args.length > 0 ? args[0] : Launcher.DEFAULT_CONFIG);
+        launcher.startThreads();
     }
-
-
 }

@@ -1,0 +1,15 @@
+# build output
+universe/out/
+JBend.jar
+docs/api/
+demo/build/
+*.class
+
+# local configuration and data
+universe/config/application.conf
+demo/data/
+logs/
+
+.DS_Store
+*.iml
+.idea/

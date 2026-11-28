@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Changes in 2.0 - JBend documentation</title>
+<link rel="stylesheet" href="docs.css">
+</head>
+<body>
+<noscript><p style="padding:8px 14px"><a href="index.html">JBend documentation: all pages</a></p></noscript>
+<main>
+<h1>Changes in 2.0</h1>
+<p class="kind">What changed from JBend 1.4, and what old code needs</p>
+<p>JBend 1.x (2020 to 2022) was assembled in <code>Main</code> with method calls and grew a config language that was never finished or committed.
+Version 2.0 finishes that idea and rebuilds the parts that could not be trusted on a public server. Class names and the public methods
+1.x applications used are kept.</p>
+
+<h2>New</h2>
+<ul>
+<li><b>Startup from configuration.</b> <code>Main</code> reads <code>config/application.conf</code> and does nothing else. Blocks for web, WebSocket and TCP servers, the bridge, the proxy, database, login, caretaker and application threads, with handler classes named in the file.</li>
+<li><b>Config errors are reported</b> with line numbers before anything starts. Values can come from environment variables.</li>
+<li><b>Request and Response objects</b> and a <code>handle</code> hook for HTTP, with deferred responses for database-backed pages.</li>
+<li><b>Mounts, page variables, <code>upgrade</code></b> (WebSockets on the web server's port), <code>/api/status</code>.</li>
+<li><b>The WebSocket bridge</b>, for putting a TCP server in a browser.</li>
+<li><b>Query parameters</b>: <code>new ServerQuery("... WHERE name = ?", name)</code>, plus <code>value()</code>, <code>count()</code>, <code>failed()</code>.</li>
+<li><b>Sessions</b> with random tokens, and a JSON account API.</li>
+<li><b>Custom console commands</b> with <code>Console.register</code>.</li>
+<li><b>Bind addresses and connection limits</b> per server.</li>
+</ul>
+
+<h2>Fixed</h2>
+<div class="tablewrap"><table>
+<tr><th>Area</th><th>1.x</th><th>2.0</th></tr>
+<tr><td>Reading</td><td>One buffer shared by every connection, decoded whole as a string. Requests split across reads were lost; binary data was mangled.</td><td>Bytes are collected per connection until a whole message is there.</td></tr>
+<tr><td>Writing</td><td>One non-blocking write per message. Whatever the socket would not take at once was dropped, so large files arrived truncated.</td><td>Per-connection send queue, drained as the socket allows.</td></tr>
+<tr><td>Connections</td><td>Looked up by remote port, so two clients behind different addresses with the same port were confused.</td><td>Each socket carries its own connection object.</td></tr>
+<tr><td>Static files</td><td><code>GET /../../etc/passwd</code> was served. Most types were sent with the wrong content type.</td><td>Paths are resolved and confined; a full content-type table.</td></tr>
+<tr><td>HTTP</td><td>No keep-alive, no Content-Length, no HEAD.</td><td>HTTP/1.1 with all three.</td></tr>
+<tr><td>WebSocket</td><td>Single unfragmented frames up to 64 KB; no ping, no close handshake, no origin check.</td><td>The full framing rules of RFC 6455.</td></tr>
+<tr><td>Passwords</td><td>Encrypted with a key written in the source, so anyone with the code could decrypt every password.</td><td>Salted PBKDF2 hashes.</td></tr>
+<tr><td>Identity</td><td>A <code>usr</code> cookie containing the username. Anyone could set it and be anyone.</td><td>Random session tokens, stored hashed.</td></tr>
+<tr><td>Admin</td><td>A web form that ran console commands for whoever sent the right cookie.</td><td>Removed. The console is the terminal.</td></tr>
+<tr><td>SQL</td><td>Statements built by joining strings, including text from requests.</td><td>Prepared statements with parameters.</td></tr>
+<tr><td>Database</td><td>A queue shared between threads without synchronisation; a lost connection meant a restart; the caretaker called <code>System.exit</code> when a check failed.</td><td>A thread-safe queue, automatic reconnect, and a caretaker that only reports.</td></tr>
+<tr><td>CPU</td><td>The console, login handler, data manager and application loop spun without sleeping, each holding a core at 100%.</td><td>Every thread blocks or sleeps when it has nothing to do.</td></tr>
+<tr><td>Repository</td><td>The MySQL driver's full source tree, a built jar, object files and editor files were committed.</td><td>The driver jar and its licence only.</td></tr>
+</table></div>
+
+<h2>Running a 1.x application on 2.0</h2>
+<p>Applications that compiled against 1.4 need these changes:</p>
+<div class="tablewrap"><table>
+<tr><th>1.x</th><th>2.0</th></tr>
+<tr><td>Your own <code>com.Main</code> building a <code>Launcher</code></td><td>Delete it and describe the application in <code>config/application.conf</code>; or keep it, using <code>new Launcher()</code> and the <code>add...</code> methods, which still exist.</td></tr>
+<tr><td><code>new Server(new WebSocket(port) { ... })</code> inline</td><td>A named subclass, referenced by <code>handler</code>. <code>processCustomMessage</code> is unchanged.</td></tr>
+<tr><td><code>users</code>, <code>bans</code>, <code>settings</code> tables</td><td><code>jbend_users</code>, <code>jbend_sessions</code>, <code>jbend_bans</code>. Old tables are left alone and no longer read. Accounts must be registered again.</td></tr>
+<tr><td>Checking the <code>usr</code> cookie</td><td><code>req.user()</code> or <code>c.getUser()</code>.</td></tr>
+<tr><td>Form posts with <code>packet=0/1/3</code> for register, login, logout</td><td><code>POST /api/register</code>, <code>/api/login</code>, <code>/api/logout</code>.</td></tr>
+<tr><td><code>env.cfg</code> and <code>routes.cfg</code> next to <code>src</code></td><td><code>config/application.conf</code>; routes inline or in a file named by <code>routes</code>.</td></tr>
+<tr><td><code>ServerQuery</code> with SQL built from strings</td><td>Still runs. Move values to <code>?</code> parameters.</td></tr>
+<tr><td><code>getResponse()</code> text parsing</td><td>Still works. <code>value("column")</code> is simpler.</td></tr>
+<tr><td><code>processGET</code> / <code>processPOST</code> overrides</td><td>Still called. New code should override <code>handle</code>.</td></tr>
+<tr><td><code>Main.launcher.cryptography()</code></td><td>Still there. The hand-written ciphers in <code>com.util.crypt</code> were a learning exercise and are not used by JBend for anything; do not protect real data with them.</td></tr>
+</table></div>
+</main>
+<script src="docs.js"></script>
+</body>
+</html>

@@ -1,0 +1,42 @@
+# A JBend application is described by this file.
+# Copy it to application.conf (./init.sh does that) and change what you need.
+# Reference: https://kanetempleton.com/JBend/docs/configuration.html
+#
+# A block starts with a name and a colon, holds one setting per line, and ends
+# at a blank line. Blocks start in the order they are written.
+
+app-id:my-app
+
+# A web server on port 8080 serving the files in res/front.
+webserver:
+listen 8080
+home res/front
+routes config/routes.cfg
+
+# Uncomment for a database (MySQL or MariaDB) and user accounts.
+# The password can come from the environment instead: source env:DB_DSN
+#
+#dataserver:
+#source localhost my_database
+#credentials my_user my_password
+#
+#login:
+#sessions 7d
+
+# A WebSocket server. Give it a handler class of your own to make it do
+# something besides echo; `upgrade /ws 8081` in the webserver block makes it
+# reachable on the web server's port.
+#
+#websocket:
+#listen 8081
+#handler com.example.MySocket
+
+# A plain TCP server, line based.
+#
+#tcp:
+#listen 9000
+
+# Your own thread: a game loop, a scheduler, anything Runnable.
+#
+#app:
+#class com.example.MyLoop

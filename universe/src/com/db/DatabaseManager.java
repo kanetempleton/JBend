@@ -1,344 +1,299 @@
-/* TODO: support multiple concurrent database connections
-
- */
-
 package com.db;
 
-import java.sql.*;
-import com.console.*;
-import java.util.LinkedList;
-import com.server.entity.ServerConnection;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.ResultSetMetaData;
+import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
 import com.Main;
+import com.console.Console;
+import com.server.entity.ServerConnection;
 
+/**
+ * The database thread. Every query in a JBend application goes through one
+ * queue and runs on this one thread, in order, so the network threads never
+ * wait on MySQL and results come back as callbacks ({@link ServerQuery#done()}).
+ *
+ * <p>Statements are prepared, with values bound to {@code ?} placeholders. The
+ * connection is checked before use and reopened if the database went away, so
+ * a MySQL restart or an idle timeout doesn't need a JBend restart.</p>
+ *
+ * <p>Works with MySQL and MariaDB through the bundled Connector/J.</p>
+ */
+public class DatabaseManager implements Runnable {
 
+    private String dburl = "127.0.0.1", dbname = "jbend", dbuser = "root", dbpass = "";
+    private int dbport = 3306;
+    private String params = "useSSL=false&allowPublicKeyRetrieval=true&characterEncoding=utf8&useUnicode=true&serverTimezone=UTC";
+    private String tablePrefix = "jbend_";
 
-public class DatabaseManager implements Runnable  {
-
-    private String dburl,dbname,dbuser,dbpass;
-    private int dbport;
     private Connection connection;
+    private final LinkedBlockingQueue<Query> queue = new LinkedBlockingQueue<>();
+    private final DBFunctions quickFunctions = new DBFunctions();
+    private volatile boolean reconnect;
+    private long lastUsed, lastConnectAttempt;
+    private long queriesRun, queryErrors;
+    private boolean announced;
 
-    private LinkedList<Query> queryQueue;
-
-    private boolean connect,disconnect,reconnect;
     public boolean awake;
-    public boolean dontsleep;
-    private DBFunctions quickFunctions;
 
-    public DatabaseManager() {
-        dburl = "127.0.0.1";
-        dbport = 3306;
-        dbname = "jbend";
-        dbuser = "root";
-        dbpass = "admin";
-        connection = null;
-        queryQueue = new LinkedList<>();
-        disconnect=awake=false;
-        connect=true;
-        reconnect=false;
-        dontsleep=false;
-        quickFunctions = new DBFunctions();
-        //connection = DriverManager.getConnection(dburl,dbuser,dbpass);
-    }
+    public DatabaseManager() { }
 
-
-    public void runStartupDatabaseCheck() {
-    //    quickFunctions.createTable("maps","mapcode INTEGER, data TEXT");
-        quickFunctions.createTable("users","id INTEGER PRIMARY KEY AUTO_INCREMENT, username TEXT, password TEXT, email TEXT, privileges INTEGER");
-    //    quickFunctions.createTable("players","username TEXT, x INTEGER, y INTEGER, z INTEGER");
-        quickFunctions.createTable("settings","name TEXT, value TEXT");
-        quickFunctions.createTable("bans","name TEXT, ip TEXT");
-    }
-
-    @Override
     public void run() {
+        connect();
+        announced = true;
+        Main.launcher.nextStage(); // the servers start whether or not the database is up
         while (true) {
-            awake=true;
-            if (reconnect) {
-                disconnect();
-                connect=true;
-            }
-            if (connect) {
-                connect();
-                connect=false;
-                if (reconnect) {
-                    reconnect=false;
-                    dontsleep=false;
-                }
-            } else if (disconnect) {
-                disconnect();
-                disconnect=false;
-            } else {
-                while (queryQueue.size() > 0) {
-                    Query Q = queryQueue.removeFirst();
-                    doQuery(Q);
-                }
-            }
-            if (!dontsleep) {
+            Query q;
+            try {
                 awake = false;
-                enterSleep();
+                q = queue.take();
+                awake = true;
+            } catch (InterruptedException e) {
+                return;
+            }
+            try {
+                doQuery(q);
+            } catch (Throwable t) { // a failing callback must not kill the database thread
+                Console.output("Database", "Error in query callback: " + t);
+                t.printStackTrace();
             }
         }
     }
 
+    // --------------------------------------------------------------- queue
 
-    public static void wakeUp() {
-        if (Main.launcher.databaseManager().awake)
-            return;
-        synchronized(Main.launcher.databaseLock){
-            Main.launcher.databaseLock.notifyAll();
-        }
-    }
-    public static void enterSleep() {
-        synchronized(Main.launcher.databaseLock){
-            try{
-                Main.launcher.databaseLock.wait();
-            } catch(InterruptedException e){
-                Console.output("sleep interrupted");
-            }
-        }
-    }
-
-    public void connectToDatabase() {
-        connect=true;
-        wakeUp();
-        //connect();
-    }
-    public void disconnectFromDatabase() {
-        disconnect=true;
-        wakeUp();
-        //disconnect();
-    }
-    /* query(c,q):
-        insert a query into the queue to be executed and trigger a wake up
-     */
+    /** Queue a statement with no callback. */
     public void query(ServerConnection c, String q) {
-        Query Q = new Query(c,q);
-        queryQueue.addLast(Q);
-        //Main.server.sendDatabase = true;
-        wakeUp();
+        Query Q = new Query(c, q);
+        Q.setLog(true);
+        queue.add(Q);
     }
+
+    /** Queue a statement. Its {@link ServerQuery}, if any, is told when it has run. */
     public void query(Query Q) {
-        queryQueue.addLast(Q);
-        wakeUp();
+        queue.add(Q);
     }
 
+    /** Statements waiting to run. */
+    public int pending() { return queue.size(); }
+    public long queriesRun() { return queriesRun; }
+    public long queryErrors() { return queryErrors; }
 
-    /* doQuery(q):
-        perform query processing logic.
-     */
+    /** Kept for JBend 1.x code; the queue wakes the thread by itself now. */
+    public static void wakeUp() { }
+
+    // ----------------------------------------------------------- execution
+
+    private boolean ensureConnected() {
+        long now = System.currentTimeMillis();
+        try {
+            if (reconnect) {
+                reconnect = false;
+                disconnect();
+            }
+            if (connection != null && now - lastUsed > 30000 && !connection.isValid(2))
+                disconnect();
+        } catch (SQLException e) {
+            connection = null;
+        }
+        if (connection == null && now - lastConnectAttempt >= 3000)
+            connect();
+        return connection != null;
+    }
 
     private void doQuery(Query Q) {
-        ServerConnection c = Q.from();
-        String q = Q.contents();
-        String rv = "";
-        if (connection==null) {
-            Console.output("Error: not connected to a database.");
+        ServerQuery sq = Q.getAttachedServerQuery();
+        String sql = Q.contents();
+        if (!ensureConnected()) {
+            queryErrors++;
+            if (sq != null)
+                sq.fail("not connected to the database");
             return;
         }
-
         if (Q.logResults())
-            Console.output("Attempting query: "+q);
-        try (Statement s = connection.createStatement();) {
-            if (s.execute(q)) {
-                int numCols = s.getResultSet().getMetaData().getColumnCount();
-                while (s.getResultSet().next()) {
-                    String row = "";
-                    for (int i = 1; i <= numCols; i++) {
-                        row += "["+s.getResultSet().getMetaData().getColumnName(i)+"="+s.getResultSet().getString(i) + "] ";
+            Console.output("Database", "Query: " + sql);
+        queriesRun++;
+        for (int attempt = 0; ; attempt++) {
+            try (PreparedStatement s = connection.prepareStatement(sql)) {
+                Object[] p = Q.params();
+                for (int i = 0; i < p.length; i++)
+                    s.setObject(i + 1, p[i]);
+                boolean hasRows = s.execute();
+                lastUsed = System.currentTimeMillis();
+                String[] cols = new String[0];
+                List<String[]> rows = new ArrayList<>();
+                int affected = 0;
+                if (hasRows) {
+                    try (ResultSet rs = s.getResultSet()) {
+                        ResultSetMetaData md = rs.getMetaData();
+                        cols = new String[md.getColumnCount()];
+                        for (int i = 0; i < cols.length; i++)
+                            cols[i] = md.getColumnLabel(i + 1);
+                        while (rs.next()) {
+                            String[] row = new String[cols.length];
+                            for (int i = 0; i < cols.length; i++)
+                                row[i] = rs.getString(i + 1);
+                            rows.add(row);
+                            if (Q.logResults())
+                                Console.output("Database", "Row: " + String.join(", ", row));
+                        }
                     }
-                    rv=row;
-                    if (Q.getAttachedServerQuery()!=null)
-                        Q.getAttachedServerQuery().appendResponse(rv);
-                    if (Q.logResults())
-                        Console.output("Row: "+row+""); //process rows here
-
+                } else {
+                    affected = s.getUpdateCount();
                 }
-                s.getResultSet().close();
-
+                if (sq != null)
+                    sq.complete(cols, rows, affected);
+                return;
+            } catch (SQLException e) {
+                // a dropped connection shows up as SQL state 08xxx: reconnect and try once more
+                boolean lost = e.getSQLState() != null && e.getSQLState().startsWith("08");
+                if (lost && attempt == 0) {
+                    disconnect();
+                    connect();
+                    if (connection != null)
+                        continue;
+                }
+                queryErrors++;
+                Console.output("Database", "Query failed: " + e.getMessage() + "  [" + sql + "]");
+                if (sq != null)
+                    sq.fail(e.getMessage());
+                return;
             }
-            //s.close();
-        } catch (SQLException e) {
-            Console.output("query error: "+e.getMessage());
-            //disconnect();
-           // connect();
-        }
-        if (Q.logResults())
-            Console.output("Query complete.");
-
-        if (rv.length()>0) {
-            String build = "";
-            String subbuild = "";
-            int stage = 0;
-            for (int i=0; i<rv.length(); i++) {
-                char ch = rv.charAt(i);
-                if (ch == '[' && stage==0) {
-                    if (build.length()>0)
-                        build+=',';
-                    stage=1;
-                    continue;
-                }
-                if (ch == ']' && stage==1) {
-                    stage=0;
-                    continue;
-                }
-                if (stage==1) {
-                    build+=ch;
-                }
-                //build+=rv.charAt(i);
-
-            }
-            rv=build;
-        }
-
-       // System.out.println("rv:"+rv);
-        if (rv.startsWith("COUNT(*)=")) {
-            rv = rv.substring(9);
-        }
-        if (Q.getAttachedServerQuery()!=null) {
-            Q.getAttachedServerQuery().finish(rv);
         }
     }
 
-    /* queryUpdate(q):
-        execute a query that updates a table in database
-        returns the number of records affected
-
-        TODO: implement thread-level support for this
-     */
-
-    public int queryUpdate(String q) {
-        if (connection==null) {
-            Console.output("Error: not connected to a database.");
-            return -1;
-        }
-        try (Statement s = connection.createStatement();) {
-            int rv = s.executeUpdate(q);
-            //s.close();
-            return rv;
-        } catch (SQLException e) {
-            Console.output("SQL Error: "+e.getMessage());
-        }
-        return -1;
-    }
-
-    public void resetConnection() {
-        dontsleep=true;
-        reconnect=true;
-        wakeUp();
-    }
-
-    /* setDatabaseURL(host,port):
-        set host url and port of database to connect to.
-        pass host as null or port as -1 to leave unchanged
-     */
-    public void setDatabaseURL(String host, int port) {
-        if (host!=null)
-            dburl=host;
-        if (port!=-1)
-            dbport=port;
-        Console.output("Updated database url: "+dburl+":"+dbport);
-    }
-
-    public void setCurrentDatabase(String name) {
-        dbname = name;
-        Console.output("Updated database name to "+dbname);
-        connect();
-    }
-
-    /* setLoginCredentials(user,pass):
-        set the login fields for database connectivity.
-        pass a parameter as null to leave it unchanged
-     */
-    public void setLoginCredentials(String user, String pass) {
-        if (user!=null)
-            dbuser = user;
-        if (pass!=null)
-            dbpass = pass;
-        Console.output("Updated login credentials: user="+dbuser+" ; pass="+dbpass);
-        checkRefresh();
-    }
-
+    // ---------------------------------------------------------- connection
 
     private void connect() {
-        Console.output("Attempting database connection to "+getFullURL());
+        lastConnectAttempt = System.currentTimeMillis();
         try {
-            if (connection != null)
-                disconnectFromDatabase();
+            DriverManager.setLoginTimeout(5);
             connection = DriverManager.getConnection(getFullURL(), dbuser, dbpass);
-            Console.output("Connection opened successfully!");
-          //  runStartupDatabaseCheck();
-            Main.launcher.nextStage();
+            lastUsed = System.currentTimeMillis();
+            Console.output("Database", "Connected to " + dbname + " at " + dburl + ":" + dbport + " as " + dbuser);
         } catch (SQLException e) {
-            Console.output("Error connecting to database.");
-            e.printStackTrace();
+            connection = null;
+            Console.output("Database", "Could not connect to " + dbname + " at " + dburl + ":" + dbport + ": " + e.getMessage());
+            if (!announced)
+                Console.output("Database", "Starting anyway. Queries will fail until the database is reachable.");
         }
     }
 
     private void disconnect() {
-        if (connection==null) {
-            Console.output("Error: not connected to a database.");
+        if (connection == null)
             return;
-        }
-        Console.output("Disconnecting from current database...");
         try {
             connection.close();
-            connection = null;
-            Console.output("Connection closed successfully.");
-        } catch (SQLException e) {
-            Console.output("Error disconnecting from database.");
-        }
+        } catch (SQLException e) { /* it was broken anyway */ }
+        connection = null;
     }
+
+    /** True if the last attempt to reach the database succeeded. */
+    public boolean isConnected() { return connection != null; }
+
+    public void connectToDatabase() { reconnect = true; queue.add(new Query(null, "SELECT 1")); }
+    public void disconnectFromDatabase() { reconnect = true; }
+    /** Close and reopen the connection before the next query. */
+    public void resetConnection() { reconnect = true; }
+
+    // -------------------------------------------------------------- config
+
+    private static final Pattern GO_DSN = Pattern.compile("^([^:@/]*)(?::(.*))?@(?:tcp)?\\(?([^:()/]+)(?::(\\d+))?\\)?/([^?]+)(?:\\?(.*))?$");
+    private static final Pattern URL_DSN = Pattern.compile("^(?:jdbc:)?(?:mysql|mariadb)://(?:([^:@/]*)(?::([^@]*))?@)?([^:/?]+)(?::(\\d+))?/([^?]+)(?:\\?(.*))?$");
+
+    /**
+     * Configure everything from one connection string. Both common shapes work:
+     * <ul>
+     * <li>{@code user:password@tcp(host:3306)/database} (the Go MySQL driver's format)</li>
+     * <li>{@code mysql://user:password@host:3306/database}</li>
+     * </ul>
+     * Returns false if the string is neither.
+     */
+    public boolean setDSN(String dsn) {
+        if (dsn == null)
+            return false;
+        dsn = dsn.trim();
+        Matcher m = URL_DSN.matcher(dsn);
+        if (!m.matches())
+            m = GO_DSN.matcher(dsn);
+        if (!m.matches())
+            return false;
+        if (m.group(1) != null && !m.group(1).isEmpty())
+            dbuser = m.group(1);
+        if (m.group(2) != null)
+            dbpass = m.group(2);
+        dburl = m.group(3);
+        if (m.group(4) != null)
+            dbport = Integer.parseInt(m.group(4));
+        dbname = m.group(5);
+        return true;
+    }
+
+    public void setDatabaseURL(String host, int port) {
+        if (host != null) {
+            if (host.contains(":")) {
+                String[] hp = host.split(":");
+                dburl = hp[0];
+                try { dbport = Integer.parseInt(hp[1]); } catch (NumberFormatException e) { /* keep the default */ }
+            } else {
+                dburl = host;
+            }
+        }
+        if (port != -1)
+            dbport = port;
+    }
+
+    public void setCurrentDatabase(String name) { dbname = name; reconnect = true; }
+
+    public void setLoginCredentials(String user, String pass) {
+        if (user != null)
+            dbuser = user;
+        if (pass != null)
+            dbpass = pass;
+    }
+
+    public void setDB_url(String url) { setDatabaseURL(url, -1); }
+    public void setDB_name(String name) { dbname = name; }
+    public void setDB_user(String usr) { dbuser = usr; }
+    public void setDB_pass(String pass) { dbpass = pass; }
+
+    /**
+     * Prefix for the tables JBend creates for itself (accounts, sessions, bans).
+     * The default is {@code jbend_}, so JBend can share a database with another
+     * application that already has a {@code users} table.
+     */
+    public void setTablePrefix(String p) { tablePrefix = p == null ? "" : p.replaceAll("[^A-Za-z0-9_]", ""); }
+    public String getTablePrefix() { return tablePrefix; }
+    /** The real name of one of JBend's own tables: {@code table("users")} is {@code jbend_users} by default. */
+    public String table(String name) { return tablePrefix + name; }
 
     public String getFullURL() {
-        return "jdbc:mysql://"+dburl+":"+dbport+"/"+dbname+"?useJDBCCompliantTimezoneShift=true&useLegacyDatetimeCode=false&serverTimezone=America/Chicago";
+        return "jdbc:mysql://" + dburl + ":" + dbport + "/" + dbname + "?" + params;
     }
 
-    private void checkRefresh() {
-        if (connection!=null)
-            Console.output("You will need to disconnect and connect again for these changes to apply.");
-    }
+    public String getURL() { return dburl; }
+    public String getDatabaseName() { return dbname; }
+    public String getDatabaseUser() { return dbuser; }
+    public int getPort() { return dbport; }
+    public DBFunctions quickFunctions() { return quickFunctions; }
 
-
-
-    /*
-    private String dburl,dbname,dbuser,dbpass;
-    private int dbport;
-    private Connection connection;
-     */
-    public String getURL(){return dburl;}
-    public String getDatabaseName(){return dbname;}
-    public String getDatabaseUser(){return dbuser;}
-    public String getDatabasePassword() {return dbpass;}
-    public int getPort() {return dbport;}
-    protected LinkedList<Query> getQueue() {return queryQueue;}
-
-
+    /** Pull one value out of a JBend 1.x style response string ({@code a=1,b=2}). */
     public static String getValue(String s, String field) {
-        String inner = s.substring(1,s.length()-2);
-        if (inner.split("=").length==2) {
-            String f = inner.split("=")[0];
-            String v = inner.split("=")[1];
-            if (f.equals(field))
-                return v;
+        if (s == null)
+            return null;
+        for (String part : s.split(",")) {
+            int eq = part.indexOf('=');
+            if (eq > 0 && part.substring(0, eq).equals(field))
+                return part.substring(eq + 1);
         }
-        return "null";
-    }
-
-    public void setDB_url(String url) {
-        dburl=url;
-    }
-    public void setDB_name(String name) {
-        dbname=name;
-    }
-    public void setDB_user(String usr) {
-        dbuser=usr;
-    }
-    public void setDB_pass(String pass) {
-        dbpass=pass;
-    }
-
-    public DBFunctions quickFunctions() {
-        return quickFunctions;
+        return null;
     }
 }

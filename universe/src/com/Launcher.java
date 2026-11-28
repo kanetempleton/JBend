@@ -1,693 +1,749 @@
 package com;
 
-import com.server.Server;
-import com.server.protocol.*;
-import com.db.crud.lang.*;
-import java.util.*;
-import com.func.*;
-import com.db.*;
-import com.console.*;
-import java.io.InputStreamReader;
 import java.io.BufferedReader;
-import com.server.login.*;
-import com.util.crypt.*;
-import com.util.*;
-import com.lang.conf.*;
-import javax.xml.crypto.Data;
+import java.io.File;
+import java.io.InputStreamReader;
+import java.lang.reflect.Constructor;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.Callable;
 
+import com.console.Console;
+import com.db.DatabaseLock;
+import com.db.DatabaseManager;
+import com.func.AppDef;
+import com.func.ConfFunction;
+import com.func.Def;
+import com.func.Fed;
+import com.func.Func;
+import com.lang.conf.ConfInterpreter;
+import com.server.Server;
+import com.server.login.LoginHandler;
+import com.server.protocol.HTTP;
+import com.server.protocol.Protocol;
+import com.server.protocol.TCP;
+import com.server.protocol.TCPProxy;
+import com.server.protocol.WebSocket;
+import com.server.protocol.WebSocketBridge;
+import com.server.web.Response;
+import com.util.CareTaker;
+import com.util.crypt.CryptoHandler;
+
+/**
+ * Builds an application out of {@code config/application.conf} and starts it.
+ *
+ * <p>Each block in the file becomes one thread: a database manager, a server,
+ * the login handler, your own application class. The launcher starts them one
+ * at a time, in the order they appear, and each thread calls
+ * {@link #nextStage()} when it is ready, so a web server never accepts a
+ * request before the database it depends on is connected.</p>
+ *
+ * <p>Applications reach the running pieces through the single instance at
+ * {@code Main.launcher}: {@link #databaseManager()}, {@link #getLoginHandler()},
+ * {@link #getServer(int)}, and settings from the config with
+ * {@link #setting(String, String)}.</p>
+ *
+ * <p>The same pieces can be assembled in code instead of a file with the
+ * {@code add...} methods; see the documentation's "Embedding" page.</p>
+ */
 public class Launcher implements Runnable {
 
-    public static final String JBEND_VERSION = "1.4.0";
-    /* releases for version 1
-        1.0: Initial JBend (tcp,http,ws,messy database+login+security+encryption) ok this needs cleaned up
-        1.1: JBend Jar + Custom App stuff (via ServerQuery + DatabaseUtility)
-         - how to make custom with config?
-         - fix the stupid webpackets thing that should never have existed
-        1.2: CRUD auto-management and database schema checking
-        1.3: proxy server
-         - behaving weirdly
-     -> 1.4: full configuration
-         - routes in application.conf
-        1.5: data management + security
-         - JSON support
-         - local cache
-         - encryption modes
-         - access control
-         - enable encryption mode for specified communication link
-        1.6: database server
-         - backup/restore
-        1.7: login server
-        1.8: caretaker
-         - reboot servers + database regularly
-        1.9: html generator
-        2.0: FULL DISTRIBUTED JBEND RELEASE
-             (distribution + documentation)
-             - generate config files
-             - readme and use cases
-             - documentation
-             - simple install scripts
-             - app shell
-             - version releases
-             - live todo list
-     */
+    public static final String JBEND_VERSION = "2.0.0";
+    public static final String DEFAULT_CONFIG = "config/application.conf";
+    public static final String VERSION_FILE = "config/version.conf";
+    /** How long the launcher waits for a thread to report ready before starting the next one anyway. */
+    public static final int STAGE_TIMEOUT_MS = 15000;
 
+    public static int stage;
+    public static DatabaseLock databaseLock = new DatabaseLock();
+    public static int DEBUG_SERVER_LEVEL = 0;
 
-    private Server server,websocketserver,webserver;
+    private final List<Runnable> threads = new ArrayList<>();
+    private final List<String> threadNames = new ArrayList<>();
+    private final List<Server> servers = new ArrayList<>();
+    private int startedCount;
+    private boolean announced;
+    private final long startedAt = System.currentTimeMillis();
+
     private DatabaseManager databaseManager;
     private Console console;
     private LoginHandler loginHandler;
     private CryptoHandler cryptoHandler;
-    private CareTaker caretaker;
-    private String cfg[][];
-    public static int stage;
-    public static DatabaseLock databaseLock;
-    private boolean running;
 
-    private Runnable threads[];
-    private Thread processes[];
-    private int numThreads,numProcesses;
-    private int dbThread,dbProcess;
+    /** Settings from the config file ({@code set name value}), and anything an application stores. */
+    public HashMap<String, String> lookup = new HashMap<>();
+    private final Map<String, Callable<String>> statusEntries = new LinkedHashMap<>();
+    public String app_id = "jbend-app";
+    private String appVersion = "";
+    private int configErrors;
 
-    public static final boolean USING_LOGIN_ENCRYPTION = false;
-    public static int DEBUG_SERVER_LEVEL = 0;
+    // block being read from the config
+    private String block;
+    private int blockLine;
+    private final List<Func> blockFuncs = new ArrayList<>();
+    private boolean consoleWanted = true;
 
-    public HashMap<String,Integer> threadMap;
-    public HashMap<Integer,String> threadMapInverse;
-    public HashMap<Integer,Server> serverMap;
-
-    // data
-
-    public HashMap<String,String> lookup;
-
-    // app info
-    public String app_id;
-    private String app_var_def;
-
-    private NetApplication app;
-    private boolean appLoaded;
-
-
-    public Launcher(NetApplication a) {
-        app=a;
-        appLoaded =false;
-        stage=0;
-        dbThread=0;
-        dbProcess=0;
-        numProcesses=0;
-        cfg=new String[10][2];
-        app_id="undefined";
-        app_var_def="undefined";
-        lookup = new HashMap<>();
-        for (int i=0; i<cfg.length; i++) {
-            for (int j=0; j<cfg[i].length; j++) {
-                cfg[i][j]="DNE";
-            }
-        }
-        numThreads=0;
-        threads=new Runnable[100];
-        processes = new Thread[100];
-        databaseLock = new DatabaseLock();
-        cryptoHandler = new CryptoHandler();
-        threadMap = new HashMap<>();
-        threadMapInverse = new HashMap<>();
-        serverMap = new HashMap();
-        initLauncher();
+    /** An empty launcher, for assembling an application in code with the {@code add...} methods. */
+    public Launcher() {
+        Main.launcher = this;
+        appVersion = readVersion();
     }
 
-    public void run() {
-
-        initLauncher();
+    /** Read an application from a config file. Exits with a message if the file is missing or has errors. */
+    public Launcher(String configPath) {
+        this();
+        banner();
+        loadConfig(configPath);
+        if (consoleWanted)
+            addConsole();
     }
 
-    public void startLauncher() {
-        running = true;
-
-    }
-
-
-
-
-    public void initLauncher() {
-       // running=true;
-        System.out.println("Welcome. You are using JBend version "+fetchVersion("config/version.conf"));
-
-        //start the console
-        BufferedReader br = new BufferedReader(new InputStreamReader(System.in));
-        loadThread(new Console(br),"Console");
-        //startThreads();
-        //nextStage();
-        //configuration
-        initialDataStores();
-        loadConfig("config/application.conf");
+    /** Read the default config file and add {@code app} as the last thread. */
+    public Launcher(NetApplication app) {
+        this(DEFAULT_CONFIG);
         loadThread(app, app.getAppName());
-        //startThreads();
-
     }
 
-
-    public void initialDataStores() {
-        store("console-on","true");
+    private void banner() {
+        System.out.println("JBend " + JBEND_VERSION);
     }
 
+    private String readVersion() {
+        File f = new File(VERSION_FILE);
+        if (!f.isFile())
+            return "";
+        try {
+            for (String line : Files.readAllLines(f.toPath(), StandardCharsets.UTF_8)) {
+                line = line.trim();
+                if (!line.isEmpty() && !line.startsWith("#"))
+                    return line.startsWith("version:") ? line.substring(8).trim() : line;
+            }
+        } catch (Exception e) { /* no version, no problem */ }
+        return "";
+    }
 
-    /* loadConfig
-        path to app config file; default is config/application.conf
+    /** Kept for JBend 1.x code. */
+    public String fetchVersion(String file) { return JBEND_VERSION; }
+    public void run() { startThreads(); }
 
-     */
+    // ------------------------------------------------------------- config
+
+    /** Read and execute a config file. */
     public void loadConfig(String filename) {
-        String conf = FileManager.fileDataAsString(filename).replace("\r","");
-
-        String configtokens = ConfLexer.parse(conf);
-        String syntaxtokens = ConfParser.parse(configtokens);
-        //System.out.println("parsed config: "+filename);
-
-        ArrayList<ConfFunction> program = ConfInterpreter.interpret(syntaxtokens.split("\n"));
-        execute(program);
-      //  System.out.println("config params loaded.");
-    }
-
-
-    public void loadThread(Runnable r, String name) {
-       // System.out.println("Loading thread "+name+" into queue...");
-        if (numThreads>=threads.length) {
-            System.out.println("Launcher cannot hold any more threads.");
+        File f = new File(filename);
+        if (!f.isFile()) {
+            System.out.println("No config file at " + f.getAbsolutePath());
+            System.out.println("A JBend application is described by config/application.conf.");
+            System.out.println("Copy config/application.conf.example to config/application.conf, or run ./init.sh, then start again.");
+            System.exit(1);
+        }
+        String text;
+        try {
+            text = new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            System.out.println("Could not read " + filename + ": " + e.getMessage());
+            System.exit(1);
             return;
         }
-        if (threadMap.containsKey(name)) {
-            String name2 = name+"_dupe";
-            threadMap.put(name2,numThreads);
-            threadMapInverse.put(numThreads,name2);
-            System.out.println("duplicate thread name, renamed to "+name2);
-        } else {
-            threadMap.put(name, numThreads); //store the index for this thread name
-            threadMapInverse.put(numThreads, name);
+        List<ConfFunction> program = ConfInterpreter.load(text);
+        for (String p : ConfInterpreter.problems)
+            configError(p);
+        execute(program);
+        if (configErrors > 0) {
+            System.out.println(filename + " has " + configErrors + " error" + (configErrors == 1 ? "" : "s") + ". Fix them and start again.");
+            System.exit(1);
         }
-        threads[numThreads]=r;
-        if (r instanceof Server) {
-            if (serverMap==null)
-                System.out.println("servermap");
-            if (r==null)
-                System.out.println("r");
-           // System.out.println("servermap");
-            serverMap.put(((Server)r).getPort(),(Server)r);
-        }
-        if (r instanceof Console)
-            console = (Console)threads[numThreads];
-        if (r instanceof DatabaseManager) {
-            dbThread = numThreads;
-            databaseManager = (DatabaseManager) threads[numThreads];
-        }
-        if (r instanceof LoginHandler)
-            loginHandler = (LoginHandler) threads[numThreads];
-        if (r instanceof CryptoHandler)
-            cryptoHandler = (CryptoHandler) threads[numThreads];
-        if (r instanceof CareTaker)
-            caretaker = (CareTaker) threads[numThreads];
-        if (r instanceof Server) {
-            Server s = (Server) r;
-            if (s.getAPI().getName().equals("TCP"))
-                server = (Server) threads[numThreads];
-            if (s.getAPI().getName().equals("HTTP"))
-                webserver = (Server) threads[numThreads];
-            if (s.getAPI().getName().equals("WebSocket"))
-                websocketserver = (Server) threads[numThreads];
-        }
-        System.out.println("[LAUNCHER] Loaded thread["+numThreads+"] "+name);
-        numThreads++;
+        Console.output("Launcher", "Loaded " + filename + " for application '" + app_id + "'" + (appVersion.isEmpty() ? "" : " " + appVersion));
     }
 
-    public void nextStage() {
-        stage++;
-        //startNextThread();
-       // System.out.println("[LAUNCHER] next stage...");
-        startThreads();
+    private void configError(String message) {
+        configErrors++;
+        System.out.println("config error: " + message);
     }
 
-
-    public void startThreads() {
-        if (stage<numThreads) {
-            String asdf = threadMapInverse.get(stage);
-            System.out.println("[LAUNCHER] Starting thread["+stage+"]:"+asdf+"...");
-            if (asdf.contains("atabase"))
-                dbProcess = stage;
-            processes[numProcesses] = new Thread(threads[stage]);
-            processes[numProcesses++].start();
-        } else {
-           /* if (!appLoaded) {
-                loadThread(app, app.getAppName());
-                appLoaded = true;
-                stage++;
-                processes[numProcesses] = new Thread(threads[stage]);
-                processes[numProcesses++].start();
-                nextStage();
-            } else {*/
-                System.out.println("[Launcher] Successfully started sequence of " + numThreads + " threads:");
-                for (int i = 0; i < numThreads; i++) {
-                    System.out.println("Thread[" + i + "]=" + threadMapInverse.get(i));
-                }
-                System.out.println("> Type 'help' for list of Console commands");
-            //}
-        }
-    }
-
-
-
-    //TODO: bounds check
-    public Runnable getThread(String name) {
-        return threads[threadMap.get(name)];
-    }
-
-
-    public Server getServer(int port) {
-        if (serverMap.containsKey(port)) {
-            return serverMap.get(port);
-        }
-        return null;
-    }
-    public void addConsole() {
-        if (console==null) {
-            BufferedReader br = new BufferedReader(new InputStreamReader(System.in));
-            loadThread(new Console(br),"Console");
-        }
-    }
-    public void addDatabaseManager() {
-        addDatabaseManager("localhost","jbend","root","admin");
-    }
-    public void addDatabaseManager(String addr, String name, String user, String pass) {
-        DatabaseManager m = new DatabaseManager();
-
-        //outdated:
-        String dbURL = getConfig("db_addr").equalsIgnoreCase("DNE") ? "localhost" : getConfig("db_addr");
-        String dbName = getConfig("db_name").equalsIgnoreCase("DNE") ? "jbend" : getConfig("db_name");
-        String dbUser = getConfig("db_user").equalsIgnoreCase("DNE") ? "root" : getConfig("db_user");
-        String dbPass = getConfig("db_pass").equalsIgnoreCase("DNE") ? "admin" : getConfig("db_pass");
-        m.setDB_url(addr);
-        m.setDB_name(name);
-        m.setDB_user(user);
-        m.setDB_pass(pass);
-        loadThread(m,"DatabaseManager");
-    }
-
-
-
-
-    public Server getServer() {
-        if (server==null) {
-            for (Runnable r : threads) {
-                if (r instanceof Server)
-                    if (((Server) r).getAPI().getName().equals("TCP"))
-                        return (Server) r;
-            }
-        }
-        return server;
-    }
-
-    public Server getWebServer() {
-        if (webserver==null) {
-            for (Runnable r : threads) {
-                if (r instanceof Server)
-                    if (((Server) r).getAPI().getName().equals("HTTP"))
-                        return (Server) r;
-            }
-        }
-        return webserver;
-    }
-
-    public Server getWebsocketServer() {
-        if (websocketserver==null) {
-            for (Runnable r : threads) {
-                if (r instanceof Server)
-                    if (((Server) r).getAPI().getName().equals("WebSocket"))
-                        return (Server) r;
-            }
-        }
-        return websocketserver;
-    }
-
-    public DatabaseManager databaseManager() {
-        if (databaseManager==null) {
-            for (Runnable r : threads) {
-                if (r instanceof DatabaseManager)
-                    return (DatabaseManager) r;
-            }
-        }
-        return databaseManager;
-    }
-
-    public Console console() {
-        if (console==null) {
-            for (Runnable r : threads) {
-                if (r instanceof Console)
-                    return (Console) r;
-            }
-        }
-        return console;
-    }
-
-    public LoginHandler getLoginHandler() {
-        if (loginHandler==null) {
-            for (Runnable r : threads) {
-                if (r instanceof LoginHandler)
-                    return (LoginHandler) r;
-            }
-        }
-        return loginHandler;
-    }
-
-    public CryptoHandler cryptography() {
-        if (cryptoHandler==null) {
-            for (Runnable r : threads) {
-                if (r instanceof CryptoHandler)
-                    return (CryptoHandler) r;
-            }
-        }
-        return cryptoHandler;
-    }
-
-    public void rebootDatabaseManager() {
-
-    }
-
-    // functions from conf file
-
-    public void execute(ArrayList<ConfFunction> A) {
-        for (ConfFunction f: A) {
+    public void execute(List<ConfFunction> program) {
+        for (ConfFunction f : program)
             execute(f);
-        }
     }
 
     public void execute(ConfFunction f) {
         if (f instanceof AppDef) {
             setApplicationName(f.args(0));
-        }
-        else if (f instanceof Def) {
-            loadDef(f.args(0));
-        }
-        else if (f instanceof Fed) {
+        } else if (f instanceof Def) {
+            block = f.function_name();
+            blockLine = f.line();
+            blockFuncs.clear();
+        } else if (f instanceof Fed) {
             closeDef();
+        } else if (f instanceof Func) {
+            if (block != null)
+                blockFuncs.add((Func) f);
+            else
+                topLevel((Func) f);
         }
-        else if (f instanceof Func) {
-            execfunc((Func)f);
-        } else {
-            System.out.println("execution error");
-        }
     }
 
-    public void setApplicationName(String n) {
-        app_id = n;
-    }
-
-    public void loadDef(String d) {
-        app_var_def=d;
-        store("def",d);
-       // System.out.println(""+get("def")+":");
-    }
-
-
-
-    public boolean inDef(){return !get("def").equals("DNE");}
-
-    public static boolean INTERPRETER_OUTPUT = false;
-
-    public void closeDef() {
-
-        String def = get("def");
-        switch (def) {
-            case "dataserver":
-                if (!is("database-url","DNE") && !is("database-name","DNE")
-                    && !is("database-cred-user","DNE") && !is("database-cred-pass","DNE")) {
-                    addDatabaseManager(get("database-url"),get("database-name"),get("database-cred-user"),get("database-cred-pass"));
-                } else {
-                    System.out.println("database config incomplete, using defaults...");
-                    addDatabaseManager();
-                }
+    private void topLevel(Func f) {
+        switch (f.function_name()) {
+            case "set":
+                if (f.args().length >= 2)
+                    store(f.args(0), joinFrom(f, 1));
+                else
+                    configError("line " + f.line() + ": set needs a name and a value");
                 break;
-            case "proxy":
-                int pport = Integer.parseInt(get("proxy-port"));
-                TCPProxy prox = new TCPProxy(pport);
-
-
-                String[] proxymaps = getKeys_byPrefix("proxy-map-");
-                for (String ipkey : proxymaps) {
-                    String ip = ipkey.split("-map-")[1];
-                    String ipval = get(ipkey);
-                    prox.mapPort(ip,Integer.parseInt(ipval));
-                    //System.out.println("mapping: "+ip+" -> "+ipval);
-                }
-                Server proxserver = new Server(prox,4096);
-                loadThread(proxserver,"proxy");
-                break;
-            case "webserver":
-                System.out.println("[UNLOAD WEBSERVER] "+get("webserver-home")+" "+Integer.parseInt(get("webserver-port")));
-                HTTP http_protocol = new HTTP(get("webserver-home"),Integer.parseInt(get("webserver-port")));
-                Server http = new Server(http_protocol,Server.MESSAGE_BUFFER_SIZE);
-                loadThread(http,"HTTP");
+            case "debug":
+                Server.DEBUG_LEVEL = DEBUG_SERVER_LEVEL = parseInt(f, 0, 0);
                 break;
             default:
-                break;
-        }
-      //  System.out.println();
-    }
-
-    public void execfunc(Func f) {
-        String function = f.function_name();
-        if (f.function_name().startsWith("Func_"))
-            function = f.function_name().split("_")[1];
-        if (function.contains("-"))
-            function = function.split("-")[0];
-
-        String def = def();
-        if (def().contains("-"))
-            def=def().split("-")[0];
-
-        switch (function) {
-            case "source":
-                switch (def) {
-                    case "data":
-                        System.out.println("[PLACEHOLDER] load dataserver credentials "+Tools.tokenize(f.args()," "));
-                        break;
-                    case "login":
-                        System.out.println("[PLACEHOLDER] load loginserver credentials "+Tools.tokenize(f.args()," "));
-                        break;
-                    case "dataserver":
-                       // System.out.println("[PLACEHOLDER] load database credentials "+Tools.tokenize(f.args()," "));
-                      //  addDatabaseManager();
-                        if (f.args().length<2) {
-                            System.out.println("dataserver.source: misformat");
-                            break;
-                        }
-                        store("database-url",f.args(0));
-                        store("database-name",f.args(1));
-                        break;
-                    default:
-                        System.out.println("[func] "+function+": execution undefined for "+def+"");
-                        break;
-                }
-            break;
-            case "listen":
-                switch (def) {
-                    case "proxy":
-                     //   System.out.println("[PLACEHOLDER] make proxy server listen on port "+Tools.space(f.args()));
-                        if (f.args().length == 1)
-                            store("proxy-port",f.args(0));
-                        break;
-                    case "console":
-                       // System.out.println("[PLACEHOLDER] initialize console here.");
-                       // addConsole();
-                        store("console-on","true");
-                        break;
-                    case "webserver":
-                     //   System.out.println("[PLACEHOLDER] load webserver on port "+Tools.space(f.args()));
-
-                        if (f.args().length == 1) {
-                            int num_webservers = 0;
-                            if (!get("num-webservers").equals("DNE")) {
-                                num_webservers = Integer.parseInt(get("num-webservers"));
-                            }
-                            String tag = "webserver";//-"+num_webservers+"";
-                            store("webserver-port",f.args(0));
-                            // store("num-webservers",num_webservers+1); // DO THIS ELSEWHERE
-
-                        }
-                        break;
-                    default:
-                        System.out.println("[func] "+function+": execution undefined for "+def+"");
-                        break;
-                }
-                break;
-            case "map":
-                switch (def) {
-                    case "proxy":
-                       // System.out.println("[PLACEHOLDER] define proxy mapping "+Tools.space(f.args()));
-                        if (f.args().length == 2)
-                            store("proxy-map-"+f.args(0), f.args(1));
-                        break;
-                    default:
-                        System.out.println("[func] "+function+": execution undefined for "+def+"");
-                        break;
-                }
-                break;
-            case "home":
-                switch (def) {
-                    case "webserver":
-                        //System.out.println("[PLACEHOLDER] define http home directory "+Tools.space(f.args()));
-                        store("webserver-home",f.args(0));
-                        break;
-                    default:
-                        System.out.println("[func] "+function+": execution undefined for "+def+"");
-                        break;
-                }
-                break;
-            case "credentials":
-                switch (def) {
-                    case "dataserver":
-                     //   System.out.println("[PLACEHOLDER] define http home directory "+Tools.space(f.args()));
-                        if (f.args().length<2) {
-                            System.out.println("dataserver.credentials: misformat");
-                            break;
-                        }
-                        if (f.args().length==2) {
-                            store("database-cred-user", f.args(0));
-                            store("database-cred-pass", f.args(1));
-                        } else if (f.args().length==3) {
-                            String encrypt_method = f.args(2);
-                            System.out.println("[func] "+function+": encrypt mode "+encrypt_method+" not supported yet");
-                            store("database-encrypt-pass",f.args(2));
-                        }
-                        break;
-                    default:
-                        System.out.println("[func] "+function+": execution undefined for "+def+"");
-                        break;
-                }
-                break;
-            default:
-                System.out.println("[func] undefined function "+f);
-                break;
+                configError("line " + f.line() + ": '" + f.function_name() + "' is outside any block. Blocks start with a name and a colon, like 'webserver:'");
         }
     }
 
-    public String def(){return get("def");}
-
-    public String getApplicationName(){return app_id;}
-
-    public String get(String key) {
-        if (lookup.containsKey(key))
-            return lookup.get(key);
-        return "DNE";
+    private static String joinFrom(Func f, int from) {
+        StringBuilder b = new StringBuilder();
+        for (int i = from; i < f.args().length; i++)
+            b.append(i > from ? " " : "").append(f.args(i));
+        return b.toString();
     }
 
-    public void store(String key, String value) {
-        lookup.put(key,value);
-      //  System.out.println("stored data entry for "+key);
-    }
-
-    public boolean is(String key,String x) {
-        return get(key).equals(x);
-    }
-
-
-    // annoying access methods
-
-    public Server getHTTPServer(int port) {
-        for (int i=0; i<numThreads; i++) {
-            Runnable r = threads[i];
-            if (threads[i]==null)
-                continue;
-            if (r instanceof Server) {
-                if (((Server)r).getAPI().getName().equals("HTTP")){
-                    if (((Server) r).getPort() == port)
-                        return (Server) r;
-                }
-            }
-        }
-        return null;
-    }
-
-    public String[] getKeys(String keyspec) {
-        String out = "";
-        return null;
-    }
-
-    public String[] getKeys_byPrefix(String p) {
-        String[] k = new String[Tools.filter_keys_prefix(lookup,p).length];
-        int i=0;
-        for (String newkey : Tools.filter_keys_prefix(lookup,p)) {
-            k[i++] = p+""+newkey;
-        }
-        return k;
-    }
-
-    public String fetchVersion(String versionfile) {
+    private int parseInt(Func f, int arg, int fallback) {
         try {
-            String v = FileManager.fileDataAsString(versionfile).replace("\r", "").replace("\n", "").replace(".",";;;");
-        //    System.out.println("version file: "+versionfile+": "+v);
-            String[] n = v.split(";;;");
-         //   System.out.println("len:"+v.split(";;;").length);
-            if (n.length >= 3) {
-                int x = Integer.parseInt(n[0]);
-                int y = Integer.parseInt(n[1]);
-                int z = Integer.parseInt(n[2]);
-                String vur = x + "." + y + "." + (z + 1);
-                try {
-                    FileManager.writeFile(versionfile,vur);
-                    //Runtime.getRuntime().exec("echo " + vur + " > " + versionfile);
-                    return vur;
-                } catch (Exception e) {
-                    System.out.println("Exception writing file "+versionfile);
-                   // e.printStackTrace();
-                    return vur;
-                }
+            return Integer.parseInt(f.args(arg));
+        } catch (NumberFormatException e) {
+            configError("line " + f.line() + ": " + f.function_name() + " needs a number, got '" + f.args(arg) + "'");
+            return fallback;
+        }
+    }
+
+    /** Turn {@code 90}, {@code 45s}, {@code 30m}, {@code 12h} or {@code 7d} into seconds. */
+    public static long parseDuration(String s) {
+        s = s.trim().toLowerCase();
+        long mult = 1;
+        if (s.endsWith("ms")) return Math.max(1, Long.parseLong(s.substring(0, s.length() - 2)) / 1000);
+        if (s.endsWith("s")) { s = s.substring(0, s.length() - 1); }
+        else if (s.endsWith("m")) { mult = 60; s = s.substring(0, s.length() - 1); }
+        else if (s.endsWith("h")) { mult = 3600; s = s.substring(0, s.length() - 1); }
+        else if (s.endsWith("d")) { mult = 86400; s = s.substring(0, s.length() - 1); }
+        return Long.parseLong(s) * mult;
+    }
+
+    /** A block has ended: build what it describes. */
+    public void closeDef() {
+        if (block == null)
+            return;
+        String name = block;
+        block = null;
+        try {
+            switch (name) {
+                case "dataserver": buildDataserver(); break;
+                case "login":      buildLogin(); break;
+                case "webserver":  buildServer("webserver"); break;
+                case "websocket":  buildServer("websocket"); break;
+                case "tcp":        buildServer("tcp"); break;
+                case "bridge":     buildServer("bridge"); break;
+                case "proxy":      buildServer("proxy"); break;
+                case "caretaker":  buildCareTaker(); break;
+                case "app":        buildApp(); break;
+                case "console":
+                    for (Func f : blockFuncs)
+                        if (f.function_name().equals("off"))
+                            consoleWanted = false;
+                    break;
+                default:
+                    configError("line " + blockLine + ": unknown block '" + name + "'. Blocks are: dataserver, login, webserver, websocket, tcp, bridge, proxy, caretaker, app, console");
             }
         } catch (Exception e) {
-            System.out.println("Processing exception fetching version from "+versionfile);
-            return JBEND_VERSION;
+            configError("block '" + name + "' at line " + blockLine + ": " + e);
         }
-        System.out.println("No case found for "+versionfile);
-        return JBEND_VERSION;
+        blockFuncs.clear();
     }
 
-    public String getConfig(String s) {
-        if (cfg==null)
-            return "DNE";
-        for (String[] c: cfg) {
-            if (c==null || c[0]==null || c[1]==null)
-                return "DNE";
-            if (c[0].equals(s))
-                return c[1];
+    private void unknown(String blockName, Func f) {
+        configError("line " + f.line() + ": '" + f.function_name() + "' means nothing in a " + blockName + " block");
+    }
+
+    private void buildDataserver() {
+        DatabaseManager m = new DatabaseManager();
+        for (Func f : blockFuncs) {
+            switch (f.function_name()) {
+                case "source":
+                    if (f.args().length == 1) {
+                        if (!m.setDSN(f.args(0)))
+                            configError("line " + f.line() + ": could not read the database address. Use user:password@tcp(host:3306)/database, mysql://user:password@host:3306/database, or 'source host database'");
+                    } else if (f.args().length == 2) {
+                        m.setDatabaseURL(f.args(0), -1);
+                        m.setDB_name(f.args(1));
+                    } else {
+                        configError("line " + f.line() + ": source takes a connection string, or a host and a database name");
+                    }
+                    break;
+                case "credentials":
+                    if (f.args().length < 1)
+                        configError("line " + f.line() + ": credentials takes a user and a password");
+                    else
+                        m.setLoginCredentials(f.args(0), f.args(1));
+                    break;
+                case "prefix":
+                    m.setTablePrefix(f.args(0));
+                    break;
+                default:
+                    unknown("dataserver", f);
+            }
         }
-        return "DNE";
+        loadThread(m, "DatabaseManager");
     }
 
-
-
-
-
-
-
-
-
-    public void addLoginHandler() {
-        loadThread(new LoginHandler(),"LoginHandler");
-    }
-    public void addCareTaker(long delay) {
-        loadThread(new CareTaker(delay),"CareTaker");
-    }
-    public void addTCPServer(int port) {
-        TCP tcp = new TCP(port);
-        loadThread(new Server(tcp),"TCP");
-    }
-    public void addHTTPServer(int port) {
-        HTTP http = new HTTP(HTTP.DEFAULT_HOME_DIRECTORY,port);
-        loadThread(new Server(http),"HTTP");
-    }
-    public void addHTTPServer(String homeDir, int port) {
-        HTTP http = new HTTP(homeDir,port);
-        loadThread(new Server(http),"HTTP");
-    }
-    public void addWebSocketServer(int port) {
-        WebSocket ws = new WebSocket(port);
-        loadThread(new Server(ws),"WebSocket");
+    private void buildLogin() {
+        LoginHandler lh = new LoginHandler();
+        for (Func f : blockFuncs) {
+            switch (f.function_name()) {
+                case "sessions":
+                    lh.setSessionSeconds((int) parseDuration(f.args(0)));
+                    break;
+                case "registration":
+                    lh.setRegistrationOpen(!f.args(0).equalsIgnoreCase("closed") && !f.args(0).equalsIgnoreCase("off"));
+                    break;
+                default:
+                    unknown("login", f);
+            }
+        }
+        loadThread(lh, "LoginHandler");
     }
 
+    private void buildCareTaker() {
+        long seconds = 300;
+        for (Func f : blockFuncs) {
+            if (f.function_name().equals("interval"))
+                seconds = parseDuration(f.args(0));
+            else
+                unknown("caretaker", f);
+        }
+        addCareTaker(seconds * 1000);
+    }
 
+    private void buildApp() throws Exception {
+        String cls = null, name = null;
+        for (Func f : blockFuncs) {
+            switch (f.function_name()) {
+                case "class": cls = f.args(0); break;
+                case "name": name = joinFrom(f, 0); break;
+                case "set":
+                    if (f.args().length >= 2)
+                        store(f.args(0), joinFrom(f, 1));
+                    break;
+                default: unknown("app", f);
+            }
+        }
+        if (cls == null) {
+            configError("line " + blockLine + ": an app block needs a 'class' line naming a Runnable");
+            return;
+        }
+        Object o = Class.forName(cls).getDeclaredConstructor().newInstance();
+        if (!(o instanceof Runnable)) {
+            configError("line " + blockLine + ": " + cls + " must implement Runnable (or extend NetApplication)");
+            return;
+        }
+        if (name == null)
+            name = o instanceof NetApplication ? ((NetApplication) o).getAppName() : cls.substring(cls.lastIndexOf('.') + 1);
+        loadThread((Runnable) o, name);
+    }
+
+    private void buildServer(String kind) throws Exception {
+        int port = -1, max = -1;
+        String bind = null, handler = null, home = HTTP.DEFAULT_HOME_DIRECTORY, targetHost = null;
+        int targetPort = -1;
+        for (Func f : blockFuncs) {
+            switch (f.function_name()) {
+                case "listen": port = parseInt(f, 0, -1); break;
+                case "bind": bind = f.args(0); break;
+                case "handler": handler = f.args(0); break;
+                case "home": home = f.args(0); break;
+                case "max-connections": max = parseInt(f, 0, -1); break;
+                case "target":
+                    targetHost = f.args().length > 1 ? f.args(0) : "127.0.0.1";
+                    targetPort = parseInt(f, f.args().length > 1 ? 1 : 0, -1);
+                    break;
+                default: break; // protocol-specific lines are applied below
+            }
+        }
+        if (port < 1 || port > 65535) {
+            configError("line " + blockLine + ": the " + kind + " block needs 'listen <port>'");
+            return;
+        }
+        Protocol p;
+        switch (kind) {
+            case "webserver":
+                p = handler == null ? new HTTP(home, port) : (Protocol) construct(handler, HTTP.class, home, port);
+                break;
+            case "websocket":
+                p = handler == null ? new WebSocket(port) : (Protocol) construct(handler, WebSocket.class, null, port);
+                break;
+            case "tcp":
+                p = handler == null ? new TCP(port) : (Protocol) construct(handler, Protocol.class, null, port);
+                break;
+            case "bridge":
+                if (targetPort < 1) {
+                    configError("line " + blockLine + ": a bridge block needs 'target <host> <port>'");
+                    return;
+                }
+                p = new WebSocketBridge(port, targetHost, targetPort);
+                break;
+            default:
+                p = new TCPProxy(port);
+        }
+        for (Func f : blockFuncs)
+            applyProtocolLine(kind, p, f);
+        Server s = new Server(p, Server.MESSAGE_BUFFER_SIZE);
+        if (bind != null)
+            s.setBindAddress(bind);
+        if (max > 0)
+            s.setMaxConnections(max);
+        loadThread(s, p.getName() + ":" + port);
+    }
+
+    private void applyProtocolLine(String kind, Protocol p, Func f) {
+        String fn = f.function_name();
+        switch (fn) {
+            case "listen": case "bind": case "handler": case "home": case "max-connections": case "target":
+                return;
+            default:
+        }
+        if (p instanceof HTTP) {
+            HTTP h = (HTTP) p;
+            switch (fn) {
+                case "routes": h.setRoutesFile(f.args(0)); return;
+                case "route":
+                    if (f.args().length == 2) h.addRoute(f.args(0), f.args(1));
+                    else configError("line " + f.line() + ": route takes a URL and a file, like 'route /play /game/play.html'");
+                    return;
+                case "mount":
+                    if (f.args().length == 2) h.mount(f.args(0), f.args(1));
+                    else configError("line " + f.line() + ": mount takes a URL prefix and a directory");
+                    return;
+                case "set":
+                    if (f.args().length >= 2) h.setVar(f.args(0), joinFrom(f, 1));
+                    else configError("line " + f.line() + ": set takes a name and a value");
+                    return;
+                case "upgrade":
+                    if (f.args().length == 2) h.addUpgrade(f.args(0), parseInt(f, 1, -1));
+                    else configError("line " + f.line() + ": upgrade takes a path and the port of a WebSocket server, like 'upgrade /ws 8091'");
+                    return;
+                case "max-body": h.setMaxBody(parseInt(f, 0, 1024 * 1024)); return;
+                case "status": h.setStatusEndpoint(!f.args(0).equalsIgnoreCase("off")); return;
+                default:
+            }
+        }
+        if (p instanceof WebSocket) {
+            WebSocket w = (WebSocket) p;
+            switch (fn) {
+                case "origin":
+                    for (String o : f.args()) w.allowOrigin(o);
+                    return;
+                case "ping": w.setPingInterval((int) parseDuration(f.args(0)) * 1000); return;
+                case "idle": w.setIdleTimeout((int) parseDuration(f.args(0)) * 1000); return;
+                case "mode":
+                    if (p instanceof WebSocketBridge) {
+                        ((WebSocketBridge) p).setTextMode(f.args(0).equalsIgnoreCase("text"));
+                        return;
+                    }
+                    break;
+                default:
+            }
+        }
+        if (p instanceof TCP && fn.equals("greeting")) {
+            ((TCP) p).setGreeting(joinFrom(f, 0));
+            return;
+        }
+        if (p instanceof TCPProxy) {
+            TCPProxy x = (TCPProxy) p;
+            switch (fn) {
+                case "map":
+                    if (f.args().length == 2) x.mapPort(f.args(0), parseInt(f, 1, -1));
+                    else configError("line " + f.line() + ": map takes a host name and a port");
+                    return;
+                case "default": x.setDefaultPort(parseInt(f, 0, -1)); return;
+                case "backend": x.setBackendHost(f.args(0)); return;
+                default:
+            }
+        }
+        unknown(kind, f);
+    }
+
+    /** Build a handler class named in the config. It may take (String home, int port), (int port), or nothing. */
+    private Object construct(String className, Class<?> mustBe, String home, int port) throws Exception {
+        Class<?> c = Class.forName(className);
+        if (!mustBe.isAssignableFrom(c))
+            throw new IllegalArgumentException(className + " must extend " + mustBe.getName());
+        Object o;
+        try {
+            Constructor<?> k = c.getConstructor(String.class, int.class);
+            o = k.newInstance(home, port);
+        } catch (NoSuchMethodException e) {
+            try {
+                o = c.getConstructor(int.class).newInstance(port);
+            } catch (NoSuchMethodException e2) {
+                o = c.getDeclaredConstructor().newInstance();
+                ((Protocol) o).setPort(port);
+            }
+        }
+        return o;
+    }
+
+    // ------------------------------------------------------------ threads
+
+    /** Add a thread to the start sequence. */
+    public void loadThread(Runnable r, String name) {
+        if (r == null)
+            return;
+        if (threadNames.contains(name))
+            name = name + "#" + threads.size();
+        threads.add(r);
+        threadNames.add(name);
+        if (r instanceof Console) console = (Console) r;
+        if (r instanceof DatabaseManager) databaseManager = (DatabaseManager) r;
+        if (r instanceof LoginHandler) loginHandler = (LoginHandler) r;
+        if (r instanceof Server) servers.add((Server) r);
+    }
+
+    public void loadThread(Runnable r) {
+        loadThread(r, r.getClass().getSimpleName());
+    }
+
+    /** Begin starting the loaded threads, in order. */
+    public synchronized void startThreads() {
+        if (startedCount == 0)
+            startNext();
+    }
+
+    /**
+     * Called by each thread once it is ready (port open, database connected),
+     * so the launcher can start the next one.
+     */
+    public synchronized void nextStage() {
+        stage++;
+        startNext();
+    }
+
+    private void startNext() {
+        if (startedCount >= threads.size()) {
+            if (!announced) {
+                announced = true;
+                Console.output("Launcher", "Started " + threads.size() + " threads: " + String.join(", ", threadNames));
+                if (console != null)
+                    Console.output("Launcher", "Type 'help' for console commands.");
+            }
+            return;
+        }
+        final int index = startedCount++;
+        final Runnable r = threads.get(index);
+        final String name = threadNames.get(index);
+        // Servers, the database manager, the login handler, the caretaker, the console and
+        // NetApplications report in by themselves. A plain Runnable can't, so we do it for it.
+        final boolean reports = r instanceof Server || r instanceof DatabaseManager || r instanceof LoginHandler
+                || r instanceof CareTaker || r instanceof Console || r instanceof NetApplication
+                || r instanceof com.db.crud.CRUDHandler;
+        Thread t = new Thread(r, name);
+        t.start();
+        if (!reports) {
+            stage++;
+            startNext();
+            return;
+        }
+        Thread watchdog = new Thread(new Runnable() {
+            public void run() {
+                try {
+                    Thread.sleep(STAGE_TIMEOUT_MS);
+                } catch (InterruptedException e) {
+                    return;
+                }
+                synchronized (Launcher.this) {
+                    if (startedCount == index + 1 && !announced) {
+                        Console.output("Launcher", name + " has not reported ready after " + (STAGE_TIMEOUT_MS / 1000) + "s; carrying on.");
+                        startNext();
+                    }
+                }
+            }
+        }, "launcher-watchdog");
+        watchdog.setDaemon(true);
+        watchdog.start();
+    }
+
+    public List<String> threadNames() { return new ArrayList<>(threadNames); }
+
+    public Runnable getThread(String name) {
+        int i = threadNames.indexOf(name);
+        return i < 0 ? null : threads.get(i);
+    }
+
+    // -------------------------------------------- assembling in code
+
+    public void addConsole() {
+        if (console == null)
+            loadThread(new Console(new BufferedReader(new InputStreamReader(System.in))), "Console");
+    }
+
+    public void addDatabaseManager() {
+        addDatabaseManager("localhost", "jbend", "root", "");
+    }
+
+    public void addDatabaseManager(String addr, String name, String user, String pass) {
+        DatabaseManager m = new DatabaseManager();
+        m.setDB_url(addr);
+        m.setDB_name(name);
+        m.setDB_user(user);
+        m.setDB_pass(pass);
+        loadThread(m, "DatabaseManager");
+    }
+
+    public void addLoginHandler() { loadThread(new LoginHandler(), "LoginHandler"); }
+    public void addCareTaker(long intervalMs) { loadThread(new CareTaker(intervalMs), "CareTaker"); }
+    public void addTCPServer(int port) { loadThread(new Server(new TCP(port)), "TCP:" + port); }
+    public void addHTTPServer(int port) { addHTTPServer(HTTP.DEFAULT_HOME_DIRECTORY, port); }
+    public void addHTTPServer(String home, int port) { loadThread(new Server(new HTTP(home, port)), "HTTP:" + port); }
+    public void addWebSocketServer(int port) { loadThread(new Server(new WebSocket(port)), "WebSocket:" + port); }
+    /** Add a server speaking any protocol, including a subclass of your own. */
+    public void addServer(Protocol p) { loadThread(new Server(p), p.getName() + ":" + p.getPort()); }
+
+    // ------------------------------------------------------------ lookups
+
+    /** Every server, in start order. */
+    public List<Server> servers() { return new ArrayList<>(servers); }
+
+    /** The server listening on {@code port}, or null. */
+    public Server getServer(int port) {
+        for (Server s : servers)
+            if (s.getPort() == port)
+                return s;
+        return null;
+    }
+
+    private Server firstOf(int protocolIndex) {
+        for (Server s : servers)
+            if (s.getAPI().getIndex() == protocolIndex)
+                return s;
+        return null;
+    }
+
+    /** The first TCP server, or null. */
+    public Server getServer() { return firstOf(Protocol.TCP); }
+    /** The first HTTP server, or null. */
+    public Server getWebServer() { return firstOf(Protocol.HTTP); }
+    /** The first WebSocket server, or null. */
+    public Server getWebsocketServer() { return firstOf(Protocol.WEBSOCKET); }
+    /** The database manager, or null if there is no dataserver block. */
+    public DatabaseManager databaseManager() { return databaseManager; }
+    public Console console() { return console; }
+    /** The login handler, or null if there is no login block. */
+    public LoginHandler getLoginHandler() { return loginHandler; }
+
+    public CryptoHandler cryptography() {
+        if (cryptoHandler == null)
+            cryptoHandler = new CryptoHandler();
+        return cryptoHandler;
+    }
+
+    public void setApplicationName(String n) { app_id = n; }
+    public String getApplicationName() { return app_id; }
+    /** The application's own version, from {@code config/version.conf}. */
+    public String appVersion() { return appVersion; }
+
+    // ----------------------------------------------------------- settings
+
+    /** A setting from the config ({@code set name value}), or the string {@code "DNE"} if it isn't there. */
+    public String get(String key) {
+        String v = lookup.get(key);
+        return v == null ? "DNE" : v;
+    }
+
+    /** A setting from the config, or {@code fallback} if it isn't there. */
+    public String setting(String key, String fallback) {
+        String v = lookup.get(key);
+        return v == null ? fallback : v;
+    }
+
+    public int setting(String key, int fallback) {
+        try {
+            return Integer.parseInt(lookup.get(key));
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
+    }
+
+    public void store(String key, String value) { lookup.put(key, value); }
+    public boolean is(String key, String value) { return get(key).equals(value); }
+
+    public String[] getKeys_byPrefix(String prefix) {
+        List<String> out = new ArrayList<>();
+        for (String k : lookup.keySet())
+            if (k.startsWith(prefix))
+                out.add(k);
+        return out.toArray(new String[0]);
+    }
+
+    // ------------------------------------------------------------- status
+
+    public long uptimeMillis() { return System.currentTimeMillis() - startedAt; }
+
+    public String uptimeString() {
+        long s = uptimeMillis() / 1000;
+        long d = s / 86400, h = (s % 86400) / 3600, m = (s % 3600) / 60;
+        return (d > 0 ? d + "d " : "") + (d > 0 || h > 0 ? h + "h " : "") + m + "m " + (s % 60) + "s";
+    }
+
+    public int totalConnections() {
+        int n = 0;
+        for (Server s : servers)
+            n += s.numConnections();
+        return n;
+    }
+
+    /**
+     * Add a value of your own to {@code /api/status}, computed each time it is
+     * asked for. The value is written as a JSON string.
+     */
+    public void putStatus(String key, Callable<String> value) {
+        synchronized (statusEntries) {
+            statusEntries.put(key, value);
+        }
+    }
+
+    /** What {@code /api/status} returns. */
+    public String statusJSON() {
+        StringBuilder b = new StringBuilder("{");
+        b.append("\"app\":\"").append(Response.jsonEscape(app_id)).append("\",");
+        b.append("\"appVersion\":\"").append(Response.jsonEscape(appVersion)).append("\",");
+        b.append("\"jbend\":\"").append(JBEND_VERSION).append("\",");
+        b.append("\"java\":\"").append(Response.jsonEscape(System.getProperty("java.version"))).append("\",");
+        b.append("\"uptimeSeconds\":").append(uptimeMillis() / 1000).append(",");
+        b.append("\"servers\":[");
+        for (int i = 0; i < servers.size(); i++) {
+            Server s = servers.get(i);
+            b.append(i > 0 ? "," : "").append("{\"protocol\":\"").append(s.getAPI().getName()).append("\",\"port\":").append(s.getPort())
+                    .append(",\"running\":").append(s.isRunning()).append(",\"connections\":").append(s.numConnections())
+                    .append(",\"accepted\":").append(s.totalAccepted()).append("}");
+        }
+        b.append("]");
+        if (databaseManager != null)
+            b.append(",\"database\":{\"connected\":").append(databaseManager.isConnected()).append(",\"queries\":").append(databaseManager.queriesRun())
+                    .append(",\"failed\":").append(databaseManager.queryErrors()).append("}");
+        if (loginHandler != null)
+            b.append(",\"sessions\":").append(loginHandler.sessionCount());
+        synchronized (statusEntries) {
+            for (Map.Entry<String, Callable<String>> e : statusEntries.entrySet()) {
+                String v;
+                try {
+                    v = e.getValue().call();
+                } catch (Exception ex) {
+                    v = "";
+                }
+                b.append(",\"").append(Response.jsonEscape(e.getKey())).append("\":\"").append(Response.jsonEscape(v)).append("\"");
+            }
+        }
+        return b.append("}").toString();
+    }
 }

@@ -14,6 +14,11 @@ public class InsertEntryQuery extends ServerQuery {
         super(U,"INSERT INTO "+U.getTable()+"("+Tools.comma_string(fields)+") VALUES("+parseVals(fields,types,values)+");");
     }
 
+    /** Escape a value for use inside a single-quoted SQL string. */
+    public static String escape(String v) {
+        return v == null ? "" : v.replace("\\", "\\\\").replace("'", "''");
+    }
+
     public static String parseVals(String[] fields, String[] types, String[] values) {
         if (fields.length!=types.length || fields.length!=values.length) {
             return "parsing error";
@@ -24,7 +29,7 @@ public class InsertEntryQuery extends ServerQuery {
                     types[i].equalsIgnoreCase("VARCHAR") ||
                     types[i].startsWith("varchar") ||
                     types[i].startsWith("VARCHAR")) {
-                b[i]="'"+values[i]+"'";
+                b[i]="'"+escape(values[i])+"'";
             } else {
                 b[i]=values[i];
             }
