@@ -9,8 +9,8 @@ starts. What makes it a demo is what it starts: two games from two other reposit
 |---|---|---|
 | Demo page, live status | `pages/` here | the `webserver` block |
 | JBGame (2021) | [kanetempleton/JBGame](https://github.com/kanetempleton/JBGame) | a `websocket` block with JBGame's handler, an `app` block for its game loop, its client mounted at `/jbgame` |
-| Game Test (2018) server | [kanetempleton/TCPServer](https://github.com/kanetempleton/TCPServer) | an `app` block runs it as a thread on TCP port 10018; a `bridge` block lets browsers reach it |
-| Game Test browser client | [kanetempleton/client](https://github.com/kanetempleton/client) (`web/`) | mounted at `/game2018` |
+| The Floor Is Lava (2018) server | [kanetempleton/TCPServer](https://github.com/kanetempleton/TCPServer) | an `app` block runs it as a thread on TCP port 10018; a `bridge` block lets browsers reach it |
+| The Floor Is Lava browser client | [kanetempleton/client](https://github.com/kanetempleton/client) (`web/`) | mounted at `/game2018` |
 | Documentation | `../docs` | mounted at `/docs` |
 
 ## Run it
@@ -24,7 +24,7 @@ DB_DSN='user:password@tcp(localhost:3306)/database' ./run.sh
 
 Open http://localhost:8090. The database is any MySQL or MariaDB database the user can create tables in; JBend
 keeps to tables named `jbend_*` and `jbgame_*`. Without a reachable database the demo still starts and guests can
-play JBGame; accounts and saved positions need it. The 2018 game keeps its accounts in files under `data/game2018`.
+play JBGame; accounts and saved positions need it. The Floor Is Lava (the 2018 game) keeps its accounts and records in files under `data/game2018`.
 
 ## Ports
 
