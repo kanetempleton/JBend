@@ -137,7 +137,7 @@ docs/                         the documentation site (./build.sh docs adds the A
 [config file](demo/config/application.conf) starts, in one process:
 
 - a web server for the demo page, both game clients and these docs;
-- [JBGame](https://github.com/kanetempleton/JBGame) (2021), a multiplayer tile world: a WebSocket handler and a game loop;
+- [ByteMon](https://github.com/kanetempleton/JBGame) (2021, as JBGame), a multiplayer creature-battling game: a WebSocket handler and a game loop;
 - my [2018 game server](https://github.com/kanetempleton/TCPServer), which speaks a packet format of its own over TCP,
   running as a thread, with a WebSocket bridge in front so the
   [browser port of its client](https://github.com/kanetempleton/client) can reach it.
@@ -152,7 +152,7 @@ DB_DSN='user:password@tcp(localhost:3306)/database' ./run.sh     # http://localh
 
 ## Built on JBend
 
-- **JBGame**: https://github.com/kanetempleton/JBGame
+- **ByteMon (JBGame)**: https://github.com/kanetempleton/JBGame
 - **rz-main**: the repair-ticket system I built at RZ Tech & Web. https://github.com/kanetempleton/rz-main
 
 ## Version history

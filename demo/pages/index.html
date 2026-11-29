@@ -61,11 +61,12 @@ process running right now. Below is what it is doing.</p>
 <h2>Two games run inside it</h2>
 <div class="games">
   <div class="game">
-    <h3>JBGame</h3>
+    <h3>ByteMon</h3>
     <div class="year">2021 &middot; Java server, canvas client</div>
-    <p>A multiplayer tile world. Walk an island, see other players move, chat. The server ticks five times
-       a second and streams the map in 50&times;50 sections. Play as a guest, or register and your position is saved.</p>
-    <a class="play" href="/play/jbgame">Play JBGame</a>
+    <p>Catch and battle creatures made of old computer hardware, alone or against other players. It began as
+       JBGame, a multiplayer tile world. The server ticks five times a second, runs every battle, and streams
+       the map in 50&times;50 sections. Play as a guest, or register and keep what you catch.</p>
+    <a class="play" href="/play/jbgame">Play ByteMon</a>
     <div class="src"><a href="jbgame/pages/game/play.html">Full-window version</a> &middot; <a href="/gamedev-jbgame">Dev blog</a> &middot; <a href="https://github.com/kanetempleton/JBGame">Source</a></div>
   </div>
   <div class="game">
@@ -87,7 +88,7 @@ Cloudflare
 Go web server (kanetempleton.com)      proxies /JBend/demo/ to 127.0.0.1:8090
   |
 JBend HTTP server :8090 --------------- pages, game clients, docs, /api
-  |-- /ws/jbgame    -> WebSocket server :8091 -> JBGame engine (5 ticks/s)
+  |-- /ws/jbgame    -> WebSocket server :8091 -> ByteMon engine (5 ticks/s)
   |-- /ws/game2018  -> WebSocket bridge :8092 -> 2018 server, TCP :10018
   '-- database thread -> MySQL (the same database the Go site uses)</pre>
 
@@ -162,7 +163,7 @@ interval 30m</pre>
             out += line(v.protocol, 'port ' + v.port + ': ' + n(v.connections) + ' open, ' + n(v.accepted) + ' accepted since start');
         });
         if (s.jbgamePlayers !== undefined)
-            out += line('JBGame', n(s.jbgamePlayers) + ' player' + (s.jbgamePlayers === '1' ? '' : 's') + ' in the world');
+            out += line('ByteMon', n(s.jbgamePlayers) + ' player' + (s.jbgamePlayers === '1' ? '' : 's') + ' in the world');
         box.innerHTML = out;
     }
     function poll() {
