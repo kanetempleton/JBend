@@ -1,0 +1,10 @@
+# Runs autodeploy.sh once. Started every minute by jbend-autodeploy.timer.
+[Unit]
+Description=Deploy the JBend live demo if GitHub has new commits
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=admin
+ExecStart=/home/admin/jbend/JBend/demo/autodeploy.sh

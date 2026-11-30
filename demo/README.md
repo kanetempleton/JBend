@@ -40,3 +40,11 @@ Everything listens on 127.0.0.1 only.
 ## As a service
 
 [jbend-demo.service](jbend-demo.service) is the systemd unit used on kanetempleton.com.
+
+## Deploying
+
+The server deploys itself. [jbend-autodeploy.timer](jbend-autodeploy.timer) runs
+[autodeploy.sh](autodeploy.sh) every minute: it fetches the four repositories from GitHub, and if any of them has
+new commits it fast-forwards them, runs `./build.sh` and restarts `jbend-demo`. So a `git push` to any of
+JBend, JBGame, TCPServer or client is live within about a minute. A failed build leaves the running demo as it
+was, and `journalctl -u jbend-autodeploy` shows what each run did.

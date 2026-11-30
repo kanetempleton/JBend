@@ -1,0 +1,14 @@
+# Checks GitHub for new commits to the demo's repositories every minute.
+#
+#   sudo cp jbend-autodeploy.service jbend-autodeploy.timer /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now jbend-autodeploy.timer
+[Unit]
+Description=Check for new commits to the JBend live demo every minute
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+
+[Install]
+WantedBy=timers.target
