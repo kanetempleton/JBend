@@ -21,15 +21,22 @@ import com.server.Server;
 public class JBendExtension implements BeforeEachCallback, AfterEachCallback {
 
     private static final PrintStream REAL_OUT = System.out;
-    private static final PrintStream REAL_ERR = System.err;
-    private static ByteArrayOutputStream captured = new ByteArrayOutputStream();
+    private static volatile ByteArrayOutputStream captured = new ByteArrayOutputStream();
+
+    /**
+     * Everything printed goes to the current test's buffer. The stream stays in place between
+     * tests, so a line a background thread prints late lands in a buffer instead of the console.
+     */
+    private static final PrintStream CAPTURE = new PrintStream(new java.io.OutputStream() {
+        @Override public void write(int b) { captured.write(b); }
+        @Override public void write(byte[] b, int off, int len) { captured.write(b, off, len); }
+    }, true);
 
     @Override
     public void beforeEach(ExtensionContext context) {
         captured = new ByteArrayOutputStream();
-        PrintStream p = new PrintStream(captured, true);
-        System.setOut(p);
-        System.setErr(p);
+        System.setOut(CAPTURE);
+        System.setErr(CAPTURE);
         Main.launcher = new Launcher();
         Server.DEBUG_LEVEL = 0;
     }
@@ -40,9 +47,8 @@ public class JBendExtension implements BeforeEachCallback, AfterEachCallback {
         for (Server s : Main.launcher.servers()) // ones the launcher started itself
             s.stop();
         TestKit.sleep(Main.launcher.servers().isEmpty() ? 0 : 300);
-        System.setOut(REAL_OUT);
-        System.setErr(REAL_ERR);
-        if (context.getExecutionException().isPresent()) {
+        // a test skipped by an assumption (no test database) is not a failure: no log for it
+        if (context.getExecutionException().filter(e -> !(e instanceof org.opentest4j.TestAbortedException)).isPresent()) {
             REAL_OUT.println("---- log of " + context.getDisplayName() + " ----");
             REAL_OUT.print(log());
             REAL_OUT.println("---- end of log ----");

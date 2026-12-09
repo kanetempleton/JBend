@@ -10,6 +10,7 @@ import java.util.Arrays;
 import org.junit.jupiter.api.Test;
 
 /** The 2020 coursework ciphers. Not for real secrets; these tests pin down what they do. */
+@org.junit.jupiter.api.extension.ExtendWith(com.testkit.JBendExtension.class)
 class CryptoHandlerTest {
 
     private final CryptoHandler c = new CryptoHandler();

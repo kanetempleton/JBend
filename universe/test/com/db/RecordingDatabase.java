@@ -17,6 +17,10 @@ public class RecordingDatabase extends DatabaseManager {
         return r;
     }
 
+    /** Never connects to anything, even when the launcher starts it. */
+    @Override
+    public void run() { }
+
     @Override
     public void query(Query q) {
         queries.add(q);

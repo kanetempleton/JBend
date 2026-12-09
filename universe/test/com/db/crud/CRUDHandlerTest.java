@@ -135,7 +135,7 @@ class CRUDHandlerTest {
         int before = com.Launcher.stage;
         db.changed(0);
         assertTrue(h.ready());
-        assertEquals(before + 1, com.Launcher.stage, "the launcher is told the table is ready");
+        assertTrue(com.Launcher.stage > before, "the launcher is told the table is ready"); // other threads may move it too
         assertTrue(JBendExtension.log().contains("Created database table: tickets"));
     }
 

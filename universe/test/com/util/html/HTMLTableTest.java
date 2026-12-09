@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.junit.jupiter.api.Test;
 
+@org.junit.jupiter.api.extension.ExtendWith(com.testkit.JBendExtension.class)
 class HTMLTableTest {
 
     private static final String[] COLS = {"id", "name", "notes"};
