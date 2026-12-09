@@ -141,55 +141,48 @@ public class CRUDObject {
     }
 
     public Object getField(String name) {
-        try {
-            Class c = this.getClass();
-            Field f = c.getDeclaredField(name);
-            return f.get(this);
-        } catch (Exception e) {
-            e.printStackTrace();
-            return null;
-        }
+        return getFieldValue(this, name);
     }
 
 
 
+    /** A field of the object, looked up in its class and the classes above it, or null if there is none. */
     public static Object getFieldValue(CRUDObject o, String fieldName) {
+        Field f = findField(o.getClass(), fieldName);
+        if (f == null) {
+            Console.output("CRUD", "No field '" + fieldName + "' in " + o.getClass().getName());
+            return null;
+        }
         try {
-            Class crudclass = CRUDObject.class;
-            Class curclass = o.getClass();
-            Class superclass = o.getClass().getSuperclass();
-            Field f = crudclass.getDeclaredField(fieldName);
-            f.setAccessible(true);
             return f.get(o);
-        } catch (NoSuchFieldException e) {
-            try {
-                Field f = o.getClass().getDeclaredField(fieldName);
-                f.setAccessible(true);
-                return f.get(o);
-            } catch (Exception e2) {
-                e2.printStackTrace();
-                return null;
-            }
-        } catch (Exception e) {
-            e.printStackTrace();
+        } catch (IllegalAccessException e) {
             return null;
         }
     }
 
-
-    // this might have to just be outdated and unused
+    /** Set a field of the object, looked up in its class and the classes above it. */
     public static void setFieldValue(CRUDObject o, String fieldName, Object setValue) {
-        try {
-            Class crudclass = CRUDObject.class;
-            Class curclass = o.getClass();
-            Class superclass = o.getClass().getSuperclass();
-            Field f = curclass.getDeclaredField(fieldName);
-
-            f.setAccessible(true);
-            f.set(o,setValue);
-        } catch (Exception e) {
-            e.printStackTrace();
+        Field f = findField(o.getClass(), fieldName);
+        if (f == null) {
+            Console.output("CRUD", "No field '" + fieldName + "' in " + o.getClass().getName());
+            return;
         }
+        try {
+            f.set(o, setValue);
+        } catch (IllegalAccessException | IllegalArgumentException e) {
+            Console.output("CRUD", "Could not set " + fieldName + ": " + e.getMessage());
+        }
+    }
+
+    private static Field findField(Class<?> c, String name) {
+        for (; c != null; c = c.getSuperclass()) {
+            try {
+                Field f = c.getDeclaredField(name);
+                f.setAccessible(true);
+                return f;
+            } catch (NoSuchFieldException e) { /* try the superclass */ }
+        }
+        return null;
     }
 
     //

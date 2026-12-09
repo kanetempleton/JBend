@@ -1,5 +1,7 @@
 # JBend
 
+[![CI](https://github.com/kanetempleton/JBend/actions/workflows/ci.yml/badge.svg)](https://github.com/kanetempleton/JBend/actions/workflows/ci.yml)
+
 A Java backend written from the socket up. No Spring, no Netty, no servlet container: JBend has its own
 non-blocking socket server, its own HTTP and WebSocket implementations, a database layer with callback
 queries, accounts and sessions, an operator console, and a small config language that ties them together.
@@ -118,15 +120,41 @@ new ServerQuery(c, "SELECT x, y FROM players WHERE username = ?", name) {
 | Console | Operator commands in the terminal (`status`, `connections`, `kick`, `ban`, `mysql ...`) and your own. |
 | Config | A lexer, parser and interpreter for `application.conf`, with values from environment variables. |
 
-About 8,500 lines of Java, comments included. The only dependency is the MySQL JDBC driver, which is included.
+About 8,100 lines of Java, comments included. The only dependency is the MySQL JDBC driver, which is included.
+
+## Tests
+
+```sh
+./build.sh test        # build, then run the tests
+./build.sh coverage    # the same, with a JaCoCo report in build/coverage/html
+```
+
+About 440 JUnit 5 tests, 7,100 lines, covering 96% of the lines in `universe/src`. Most of them start real servers on
+spare ports and talk to them over sockets the way clients do: HTTP requests split across packets, pipelined and
+malformed; WebSocket frames of every length, fragmented, unmasked and oversized, plus the JDK's own WebSocket client
+as a second opinion; the bridge, the proxy, connection limits, kicks and floods. The launcher is tested by running
+`com.Main` on config files, good and bad.
+
+The database, account and CRUD tests need MySQL or MariaDB. They are skipped unless `JBEND_TEST_DSN` names a
+database they may empty:
+
+```sh
+JBEND_TEST_DSN='root:password@tcp(127.0.0.1:3306)/jbend_test' ./build.sh test
+```
+
+JUnit and JaCoCo are downloaded into `build/lib` on the first run and checked against pinned SHA-256 sums; nothing
+needs installing. [GitHub Actions](.github/workflows/ci.yml) runs the whole suite on every push: Java 11, 17, 21 and
+25 against MySQL 8.4 and MariaDB 11.4, and on macOS. The live demo deploys only commits that pass.
 
 ## Repository layout
 
 ```
-build.sh, run.sh, init.sh     build, run, first-time setup
+build.sh, run.sh, init.sh     build, test, run, first-time setup
 universe/config/              application.conf.example, routes.cfg, version.conf
 universe/res/front/           the default web root
 universe/src/com/             the source
+universe/test/com/            the tests
+.github/workflows/ci.yml      CI: the tests on every push
 demo/                         the live demo: config, pages, build script, systemd unit
 docs/                         the documentation site (./build.sh docs adds the API reference)
 ```

@@ -60,8 +60,9 @@ public class Cookie {
             return out;
         for (String part : header.split(";")) {
             int eq = part.indexOf('=');
-            if (eq > 0)
-                out.add(new Cookie(part.substring(0, eq).trim(), part.substring(eq + 1).trim()));
+            String name = eq > 0 ? part.substring(0, eq).trim() : "";
+            if (!name.isEmpty())
+                out.add(new Cookie(name, part.substring(eq + 1).trim()));
         }
         return out;
     }

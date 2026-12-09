@@ -28,6 +28,8 @@ public class HTMLTable {
             j=0;
             i++;
         }
+        i=0;
+        j=0;
         column_output = new String[data.length][colNames.length];
         for (String[] col : data) {
             for (String d : col) {
@@ -132,7 +134,7 @@ public class HTMLTable {
             }
         } //column[i][x] = data entry i for column x
         int y = 0;
-        for (int i=0; i<column_names.length; i++) {
+        for (int i=0; i<column_data.length; i++) {
             if (column_data[i][x].equals(rowMatch)) {
                 y=i;
                 break;

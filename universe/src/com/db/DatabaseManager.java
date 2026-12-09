@@ -94,9 +94,11 @@ public class DatabaseManager implements Runnable {
 
     private boolean ensureConnected() {
         long now = System.currentTimeMillis();
+        boolean asked = false; // a reconnect someone asked for happens now, not after the retry delay
         try {
             if (reconnect) {
                 reconnect = false;
+                asked = true;
                 disconnect();
             }
             if (connection != null && now - lastUsed > 30000 && !connection.isValid(2))
@@ -104,7 +106,7 @@ public class DatabaseManager implements Runnable {
         } catch (SQLException e) {
             connection = null;
         }
-        if (connection == null && now - lastConnectAttempt >= 3000)
+        if (connection == null && (asked || now - lastConnectAttempt >= 3000))
             connect();
         return connection != null;
     }
@@ -222,7 +224,7 @@ public class DatabaseManager implements Runnable {
             return false;
         dsn = dsn.trim();
         Matcher m = URL_DSN.matcher(dsn);
-        if (!m.matches())
+        if (!m.matches() && !dsn.contains("://")) // another scheme, like postgres://, is not a Go DSN either
             m = GO_DSN.matcher(dsn);
         if (!m.matches())
             return false;

@@ -45,6 +45,11 @@ Everything listens on 127.0.0.1 only.
 
 The server deploys itself. [jbend-autodeploy.timer](jbend-autodeploy.timer) runs
 [autodeploy.sh](autodeploy.sh) every minute: it fetches the four repositories from GitHub, and if any of them has
-new commits it fast-forwards them, runs `./build.sh` and restarts `jbend-demo`. So a `git push` to any of
-JBend, JBGame, TCPServer or client is live within about a minute. A failed build leaves the running demo as it
-was, and `journalctl -u jbend-autodeploy` shows what each run did.
+new commits it fast-forwards them, runs `./build.sh` and restarts `jbend-demo`. So a `git push` to JBGame,
+TCPServer or client is live within about a minute.
+
+JBend's commits wait for [CI](../.github/workflows/ci.yml): the script asks GitHub for the commit's check runs and
+deploys it only once they have all passed, a few minutes after the push. A commit whose checks fail is never
+deployed; the demo stays on the last good one until a newer commit passes. (The script needs `curl` and `python3`,
+which Debian has.) A failed build also leaves the running demo as it was, and `journalctl -u jbend-autodeploy` shows
+what each run did.

@@ -12,7 +12,9 @@ public class StringArray {
     public static String[] split_until(String X, String token, String match) {
         String[] S = X.split(token);
         int found = ArrayUtils.equals_at(S,match);
-        return string.apply(ArrayUtils.to(S,found));
+        if (found < 0)
+            return string.apply(S);
+        return string.apply(Arrays.copyOfRange(S,0,found));
     }
 
     public static Object[] map(Object[] X, Function F) {
@@ -26,6 +28,6 @@ public class StringArray {
             );
 
     public static Function<Object[],String[]> string = (
-            X -> (String[])map(X,str_obj)
+            X -> Arrays.stream(X).map(str_obj).toArray(String[]::new)
     );
 }

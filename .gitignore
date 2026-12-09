@@ -3,6 +3,7 @@ universe/out/
 JBend.jar
 docs/api/
 demo/build/
+/build/
 *.class
 
 # local configuration and data

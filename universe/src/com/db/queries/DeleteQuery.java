@@ -7,6 +7,6 @@ import com.util.Tools;
 public class DeleteQuery extends ServerQuery {
 
     public DeleteQuery(DatabaseUtility U, String[] condFields, String[] condVals) {
-        super(U,"DELETE FROM "+U.getTable()+" WHERE "+ Tools.comma_string(condFields,condVals,"=")+";");
+        super(U,"DELETE FROM "+U.getTable()+" WHERE "+ Tools.separated_string(condFields,condVals,"="," AND ")+";");
     }
 }

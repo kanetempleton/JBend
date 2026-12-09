@@ -224,7 +224,7 @@ public class Tools {
     public static Object[] join(Object A[], Object B) {
         Object[] C = new Object[1];
         C[0] = B;
-        return join(A,B);
+        return join(A,C);
     }
     public static Object[] join(Object A, Object B) {
         Object[] C = new Object[2];
@@ -254,7 +254,7 @@ public class Tools {
     public static String[] join(String A[], String B) {
         String[] C = new String[1];
         C[0] = ""+B;
-        return join(A,B);
+        return join(A,C);
     }
     public static String[] join(String A, String B) {
         String[] C = new String[2];

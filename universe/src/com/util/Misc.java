@@ -54,10 +54,11 @@ public class Misc {
             if (include(field.getName(),inc)) {
                 field.setAccessible(true);
                 try {
-                    out[i] = fields[i++].get(o);
+                    out[i] = field.get(o);
                 } catch (Exception e) {
                     e.printStackTrace();
                 }
+                i++;
             }
         }
         return out;

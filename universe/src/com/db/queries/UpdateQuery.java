@@ -15,11 +15,8 @@ public class UpdateQuery extends ServerQuery {
         return Tools.comma_string(setFields,setValues,"=");
     }
 
-    //TODO: this only does equality conditions
-    // needs gte, lte, etc
-    /* */
-    //TODO: the condition values are are always taken as text with the 'values' marks around it
+    // Equality conditions only, joined with AND. Values go in as given, so quote text values.
     private static String condstring(String[] condF, String[] condV) {
-        return Tools.comma_string(condF,condV,"=");
+        return Tools.separated_string(condF,condV,"="," AND ");
     }
 }

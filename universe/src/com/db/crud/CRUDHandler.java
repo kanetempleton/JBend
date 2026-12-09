@@ -346,7 +346,7 @@ public class CRUDHandler<X extends CRUDObject> extends DatabaseUtility implement
     //this is prob what we should doo
     public void update(CRUDObject X) {
         debug("updating object "+X.getID()+"");
-        new UpdateQuery(this,X.fieldNames(),Tools.string_array(X.fieldValues()),Tools.A("id"),Tools.A(X.getID())) {
+        new UpdateQuery(this,X.fieldNames(),quoted(Tools.string_array(X.fieldValues())),Tools.A("id"),Tools.A(quoted(X.getID()))) {
             public void done() {
                 debug("the update was a success.");
             }
@@ -355,7 +355,7 @@ public class CRUDHandler<X extends CRUDObject> extends DatabaseUtility implement
 
     public void delete(CRUDObject X) {
         debug("deleting record of object "+X.getID()+"...");
-        new DeleteQuery(this,Tools.A("id"),Tools.A(X.getID())) {
+        new DeleteQuery(this,Tools.A("id"),Tools.A(quoted(X.getID()))) {
             public void done() {
                 debug("the deletion was a success.");
             }
@@ -364,13 +364,25 @@ public class CRUDHandler<X extends CRUDObject> extends DatabaseUtility implement
 
     public void delete(String id) {
         debug("deleting record of object "+id+"...");
-        new DeleteQuery(this,Tools.A("id"),Tools.A(id)) {
+        new DeleteQuery(this,Tools.A("id"),Tools.A(quoted(id))) {
             public void done() {
                 debug("the deletion was a success.");
             }
         };
     }
 
+
+    /** A value as an SQL string literal: quoted, with quotes and backslashes escaped. */
+    private static String quoted(String v) {
+        return "'" + InsertEntryQuery.escape(v) + "'";
+    }
+
+    private static String[] quoted(String[] v) {
+        String[] out = new String[v.length];
+        for (int i = 0; i < v.length; i++)
+            out[i] = quoted(v[i]);
+        return out;
+    }
 
     //// END CRUD \\\\\\\
 
@@ -535,7 +547,7 @@ public class CRUDHandler<X extends CRUDObject> extends DatabaseUtility implement
         String out = "("+PRIMARY_KEY_STANDARD_NAME+" "+PRIMARY_KEY_STANDARD_TYPE+"";
         if (!ignore_mode) {
             for (int i = 0; i < savedFields.length; i++)
-                out += ", " + savedFields[i] + " " + getSQLTypeForField(names[i]) + "";
+                out += ", " + savedFields[i] + " " + getSQLTypeForField(savedFields[i]) + "";
         } else {
             for (int i = 0; i < names.length; i++)
                 out += ", " + names[i] + " " + getSQLTypeForField(names[i]) + "";
@@ -556,7 +568,7 @@ public class CRUDHandler<X extends CRUDObject> extends DatabaseUtility implement
         String out = "("+PRIMARY_KEY_STANDARD_NAME+" "+PRIMARY_KEY_STANDARD_TYPE+" PRIMARY KEY UNIQUE";
         if (!ignore_mode) {
             for (int i = 0; i < savedFields.length; i++)
-                out += ", " + savedFields[i] + " " + getSQLTypeForField(names[i]) + "";
+                out += ", " + savedFields[i] + " " + getSQLTypeForField(savedFields[i]) + "";
         } else {
             for (int i = 0; i < names.length; i++)
                 out += ", " + names[i] + " " + getSQLTypeForField(names[i]) + "";

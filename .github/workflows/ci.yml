@@ -1,0 +1,140 @@
+# Build JBend and run its JUnit tests on every push and pull request.
+#
+# Linux jobs run the whole suite, including the tests that need a database, against a
+# real MySQL or MariaDB in a service container, on each Java version JBend supports.
+# The macOS job runs everything that doesn't need a database. The Java 21 job also
+# measures coverage and puts the numbers on the run's summary page.
+#
+# The live demo's autodeploy.sh checks this workflow's result and only deploys
+# commits that passed.
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Java ${{ matrix.java }} / ${{ matrix.db }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - java: 11
+            db: mysql:8.4
+            ping: mysqladmin ping -h 127.0.0.1 -pjbend
+          - java: 17
+            db: mysql:8.4
+            ping: mysqladmin ping -h 127.0.0.1 -pjbend
+          - java: 21
+            db: mariadb:11.4
+            ping: healthcheck.sh --connect --innodb_initialized
+            coverage: true
+          - java: 25
+            db: mysql:8.4
+            ping: mysqladmin ping -h 127.0.0.1 -pjbend
+    services:
+      db:
+        image: ${{ matrix.db }}
+        env:
+          MYSQL_ROOT_PASSWORD: jbend
+          MYSQL_DATABASE: jbend_test
+          MARIADB_ROOT_PASSWORD: jbend
+          MARIADB_DATABASE: jbend_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "${{ matrix.ping }}"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      JBEND_TEST_DSN: root:jbend@tcp(127.0.0.1:3306)/jbend_test
+      JUNIT_DETAILS: tree
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+
+      - name: Cache JUnit and JaCoCo
+        uses: actions/cache@v4
+        with:
+          path: build/lib
+          key: test-libs-${{ hashFiles('build.sh') }}
+
+      - name: Build and test
+        if: ${{ !matrix.coverage }}
+        run: ./build.sh test
+
+      - name: Build and test, measuring coverage
+        if: ${{ matrix.coverage }}
+        run: ./build.sh coverage
+
+      - name: Summary
+        if: always()
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import csv, glob, os, xml.etree.ElementTree as ET
+          tests = failed = skipped = 0
+          for f in glob.glob("build/test-results/*.xml"):
+              for case in ET.parse(f).getroot().iter("testcase"):
+                  tests += 1
+                  if case.find("failure") is not None or case.find("error") is not None:
+                      failed += 1
+                  elif case.find("skipped") is not None:
+                      skipped += 1
+          print(f"### Java ${{ matrix.java }}, ${{ matrix.db }}")
+          print(f"{tests - failed - skipped} passed, {failed} failed, {skipped} skipped")
+          if os.path.exists("build/coverage/coverage.csv"):
+              lm = lc = bm = bc = 0
+              for r in csv.DictReader(open("build/coverage/coverage.csv")):
+                  lm += int(r["LINE_MISSED"]); lc += int(r["LINE_COVERED"])
+                  bm += int(r["BRANCH_MISSED"]); bc += int(r["BRANCH_COVERED"])
+              print(f"\nCoverage: {100 * lc / (lm + lc):.1f}% of lines, {100 * bc / (bm + bc):.1f}% of branches")
+          PY
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-java${{ matrix.java }}
+          path: build/test-results
+
+      - name: Upload coverage report
+        if: ${{ matrix.coverage && always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: build/coverage/html
+
+  macos:
+    name: Java 21 / macOS, no database
+    runs-on: macos-latest
+    timeout-minutes: 15
+    env:
+      JUNIT_DETAILS: tree
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: actions/cache@v4
+        with:
+          path: build/lib
+          key: test-libs-${{ hashFiles('build.sh') }}
+      - name: Build and test
+        run: ./build.sh test
